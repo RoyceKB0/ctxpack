@@ -1,4 +1,4 @@
-"""Tests for the zero-dependency ctxpack MCP JSON-RPC 2.0 stdio server."""
+"""Tests for the zero-dependency ctxpack MCP JSON-RPC 2.0 stdio server (v1.2.0)."""
 
 from __future__ import annotations
 
@@ -6,18 +6,24 @@ import io
 import json
 from pathlib import Path
 import re
+import subprocess
 import tempfile
 import unittest
 from typing import Any
 
 from ctxpack import __version__
 from ctxpack.mcp_server import (
+    DEFAULT_MAX_BUDGET_CAP,
+    DEFAULT_MAX_FRAME_BYTES,
+    DEFAULT_MAX_JSON_DEPTH,
+    DEFAULT_MAX_TOOL_OUTPUT_CHARS,
     INVALID_PARAMS,
     INVALID_REQUEST,
     METHOD_NOT_FOUND,
     PARSE_ERROR,
     PROTOCOL_VERSION,
     CtxpackMcpServer,
+    McpJsonLimits,
     serve_stdio,
 )
 from ctxpack.redactor import audit_files_for_secrets
@@ -27,6 +33,17 @@ _VALID_SCHEMA_TYPES: frozenset[str] = frozenset(
     {"object", "string", "number", "integer", "boolean", "array", "null"}
 )
 _TOOL_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+
+_EXPECTED_EIGHT_TOOLS = [
+    "ctxpack_tree",
+    "ctxpack_bundle",
+    "ctxpack_skeleton",
+    "ctxpack_search",
+    "ctxpack_audit_secrets",
+    "ctxpack_slice",
+    "ctxpack_trace",
+    "ctxpack_diff",
+]
 
 
 def _dyn(*parts: str) -> str:
@@ -74,7 +91,7 @@ def _decode_content_length_frames(raw_output: bytes) -> list[dict[str, Any]]:
 
 
 class CtxpackMcpServerTests(unittest.TestCase):
-    """Comprehensive protocol, schema, sandbox, redaction, and framing tests."""
+    """Comprehensive protocol, schema, limits, sandbox, redaction, and framing tests."""
 
     def _populate_sample_workspace(self, root: Path) -> dict[str, str]:
         openai_key = _dyn("sk", "-proj-", "AbCdEfGh" * 4)
@@ -82,7 +99,7 @@ class CtxpackMcpServerTests(unittest.TestCase):
         gh_pat = _dyn("gh", "p_", "QwErTy12" * 5)
 
         (root / "README.md").write_text(
-            "# Sample Workspace\n\n modular context engineering demo.\n",
+            "# Sample Workspace\n\nModular context engineering demo.\n",
             encoding="utf-8",
         )
         (root / "src").mkdir(parents=True, exist_ok=True)
@@ -90,7 +107,7 @@ class CtxpackMcpServerTests(unittest.TestCase):
             '"""Core computation engine."""\n\n'
             "from __future__ import annotations\n\n\n"
             "class ContextEngine:\n"
-            '    """ Ranks and packs workspace modules."""\n\n'
+            '    """Ranks and packs workspace modules."""\n\n'
             "    def compute_score(self, weights: list[int], scale: int = 3) -> int:\n"
             '        """Compute weighted score across items."""\n'
             "        total = 0\n"
@@ -105,6 +122,22 @@ class CtxpackMcpServerTests(unittest.TestCase):
             "        state = [x * 2 for x in range(16)]\n"
             "        if not state:\n"
             "            raise RuntimeError('unreachable')\n",
+            encoding="utf-8",
+        )
+        (root / "src" / "service.py").write_text(
+            '"""High-level orchestration service importing engine."""\n\n'
+            "from __future__ import annotations\n\n"
+            "from engine import ContextEngine\n\n\n"
+            "def run_pipeline(items: list[int], divisor: int) -> int:\n"
+            "    eng = ContextEngine()\n"
+            "    raw = eng.compute_score(items)\n"
+            "    return raw // divisor\n",
+            encoding="utf-8",
+        )
+        (root / "src" / "unrelated.py").write_text(
+            '"""Standalone utility with zero dependency edges."""\n\n'
+            "def format_banner(title: str) -> str:\n"
+            "    return f'=== {title} ==='\n",
             encoding="utf-8",
         )
         (root / "src" / "client.ts").write_text(
@@ -187,6 +220,13 @@ class CtxpackMcpServerTests(unittest.TestCase):
             assert isinstance(resp_fallback, dict)
             self.assertEqual(resp_fallback["result"]["protocolVersion"], PROTOCOL_VERSION)
 
+    def test_initialize_without_params_uses_default_protocol_version(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            server = CtxpackMcpServer(tmp)
+            resp = server.handle_message({"jsonrpc": "2.0", "id": 99, "method": "initialize"})
+            assert isinstance(resp, dict)
+            self.assertEqual(resp["result"]["protocolVersion"], PROTOCOL_VERSION)
+
     def test_notifications_produce_complete_silence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             server = CtxpackMcpServer(tmp)
@@ -215,25 +255,17 @@ class CtxpackMcpServerTests(unittest.TestCase):
             self.assertEqual(resp, {"jsonrpc": "2.0", "id": "p-1", "result": {}})
 
     # ------------------------------------------------------------------
-    # 2. Strict JSON Schema audit across all 5 tools
+    # 2. Strict JSON Schema audit across all 8 tools
     # ------------------------------------------------------------------
 
-    def test_tools_list_exposes_five_strictly_typed_schemas(self) -> None:
+    def test_tools_list_exposes_eight_strictly_typed_schemas(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             server = CtxpackMcpServer(tmp)
             resp = server.handle_message({"jsonrpc": "2.0", "id": 10, "method": "tools/list"})
             assert isinstance(resp, dict)
             tools = resp["result"]["tools"]
-            self.assertEqual(len(tools), 5)
-
-            expected_names = [
-                "ctxpack_tree",
-                "ctxpack_bundle",
-                "ctxpack_skeleton",
-                "ctxpack_search",
-                "ctxpack_audit_secrets",
-            ]
-            self.assertEqual([t["name"] for t in tools], expected_names)
+            self.assertEqual(len(tools), 8)
+            self.assertEqual([t["name"] for t in tools], _EXPECTED_EIGHT_TOOLS)
 
             for tool in tools:
                 name = tool["name"]
@@ -299,7 +331,234 @@ class CtxpackMcpServerTests(unittest.TestCase):
             self.assertEqual(second["result"]["tools"][0]["name"], "ctxpack_tree")
 
     # ------------------------------------------------------------------
-    # 3. Live tool calls: tree, bundle, skeleton, search, audit_secrets
+    # 3. McpJsonLimits: 4MB frame cap, 32-depth guard, budget & output caps
+    # ------------------------------------------------------------------
+
+    def test_mcp_json_limits_defaults_and_validation(self) -> None:
+        defaults = McpJsonLimits()
+        self.assertEqual(defaults.max_frame_bytes, DEFAULT_MAX_FRAME_BYTES)
+        self.assertEqual(defaults.max_frame_bytes, 4_194_304)
+        self.assertEqual(defaults.max_json_depth, DEFAULT_MAX_JSON_DEPTH)
+        self.assertEqual(defaults.max_json_depth, 32)
+        self.assertEqual(defaults.max_budget_cap, DEFAULT_MAX_BUDGET_CAP)
+        self.assertEqual(defaults.max_budget_cap, 2_000_000)
+        self.assertEqual(defaults.max_tool_output_chars, DEFAULT_MAX_TOOL_OUTPUT_CHARS)
+        self.assertEqual(defaults.max_tool_output_chars, 400_000)
+
+        for bad_kwargs in (
+            {"max_frame_bytes": 0},
+            {"max_frame_bytes": -10},
+            {"max_frame_bytes": True},
+            {"max_json_depth": 0},
+            {"max_budget_cap": 0},
+            {"max_tool_output_chars": -1},
+        ):
+            with self.assertRaises(ValueError):
+                McpJsonLimits(**bad_kwargs)  # type: ignore[arg-type]
+
+    def test_deep_1000_and_5000_json_array_bomb_rejected_without_recursion_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            server = CtxpackMcpServer(tmp)
+
+            for depth in (33, 1000, 5000):
+                bomb_str = ("[" * depth) + ("]" * depth)
+                resp = server.handle_message(bomb_str)
+                assert isinstance(resp, dict)
+                self.assertEqual(resp["error"]["code"], INVALID_REQUEST)
+                self.assertIn("max_json_depth", resp["error"]["message"])
+
+                resp_bytes = server.handle_message(bomb_str.encode("utf-8"))
+                assert isinstance(resp_bytes, dict)
+                self.assertEqual(resp_bytes["error"]["code"], INVALID_REQUEST)
+
+    def test_deep_1000_nested_json_object_bomb_rejected_in_stdio_and_handle_message(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            nested_params = ('{"a":' * 1000) + "1" + ("}" * 1000)
+            raw_msg = (
+                f'{{"jsonrpc":"2.0","id":9,"method":"ping","params":{nested_params}}}\n'
+            ).encode("utf-8")
+
+            stdin = io.BytesIO(raw_msg + b'{"jsonrpc":"2.0","id":10,"method":"ping"}\n')
+            stdout = io.BytesIO()
+            self.assertEqual(serve_stdio(tmp, stdin=stdin, stdout=stdout), 0)
+
+            lines = [
+                json.loads(ln)
+                for ln in stdout.getvalue().decode("utf-8").splitlines()
+                if ln.strip()
+            ]
+            self.assertEqual(len(lines), 2)
+            self.assertEqual(lines[0]["error"]["code"], INVALID_REQUEST)
+            self.assertEqual(lines[1], {"jsonrpc": "2.0", "id": 10, "result": {}})
+
+    def test_deep_pre_parsed_python_dict_rejected_iteratively_without_recursion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            server = CtxpackMcpServer(tmp)
+            # Construct 500-deep dict iteratively so Python itself never recurses
+            root_params: dict[str, Any] = {}
+            cursor = root_params
+            for _ in range(500):
+                nxt: dict[str, Any] = {}
+                cursor["child"] = nxt
+                cursor = nxt
+
+            msg = {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "ping",
+                "params": root_params,
+            }
+            resp = server.handle_message(msg)
+            assert isinstance(resp, dict)
+            self.assertEqual(resp["error"]["code"], INVALID_REQUEST)
+
+    def test_brackets_inside_json_strings_do_not_trigger_false_depth_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._populate_sample_workspace(root)
+            server = CtxpackMcpServer(root)
+
+            # 300 literal '[' characters inside a valid JSON string argument (depth is only 3)
+            safe_msg = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 12,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "ctxpack_search",
+                        "arguments": {
+                            "pattern": r"\"[[[[" + ("[" * 300),
+                            "is_regex": False,
+                        },
+                    },
+                }
+            )
+            resp = server.handle_message(safe_msg)
+            assert isinstance(resp, dict)
+            self.assertIn("result", resp)
+            self.assertFalse(resp["result"]["isError"])
+
+    def test_oversized_multi_gb_content_length_header_rejected_without_allocation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            huge_header = b"Content-Length: 999999999999\r\n\r\n"
+            valid_ping = _encode_content_length_frame(
+                {"jsonrpc": "2.0", "id": 2, "method": "ping"}
+            )
+            stdin = io.BytesIO(huge_header + valid_ping)
+            stdout = io.BytesIO()
+
+            self.assertEqual(serve_stdio(tmp, stdin=stdin, stdout=stdout), 0)
+            responses = _decode_content_length_frames(stdout.getvalue())
+            self.assertEqual(len(responses), 2)
+            self.assertEqual(responses[0]["error"]["code"], INVALID_REQUEST)
+            self.assertIn("max_frame_bytes", responses[0]["error"]["message"])
+            self.assertEqual(responses[1], {"jsonrpc": "2.0", "id": 2, "result": {}})
+
+    def test_negative_content_length_and_oversized_body_recovery_in_stdio(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tight_limits = McpJsonLimits(max_frame_bytes=256)
+            neg_frame = b"Content-Length: -42\r\n\r\n"
+            oversized_frame = _encode_content_length_frame(
+                {"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {"pad": "X" * 600}}
+            )
+            valid_frame = _encode_content_length_frame(
+                {"jsonrpc": "2.0", "id": 3, "method": "ping"}
+            )
+            stdin = io.BytesIO(neg_frame + oversized_frame + valid_frame)
+            stdout = io.BytesIO()
+
+            self.assertEqual(
+                serve_stdio(tmp, stdin=stdin, stdout=stdout, limits=tight_limits),
+                0,
+            )
+            responses = _decode_content_length_frames(stdout.getvalue())
+            self.assertEqual(len(responses), 3)
+            self.assertEqual(responses[0]["error"]["code"], INVALID_REQUEST)
+            self.assertEqual(responses[1]["error"]["code"], INVALID_REQUEST)
+            self.assertEqual(responses[2], {"jsonrpc": "2.0", "id": 3, "result": {}})
+
+    def test_oversized_newline_frame_and_handle_message_frame_size_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tight_limits = McpJsonLimits(max_frame_bytes=200)
+            server = CtxpackMcpServer(tmp, limits=tight_limits)
+
+            big_str = '{"jsonrpc":"2.0","id":1,"method":"ping","pad":"' + ("Z" * 400) + '"}'
+            direct_resp = server.handle_message(big_str)
+            assert isinstance(direct_resp, dict)
+            self.assertEqual(direct_resp["error"]["code"], INVALID_REQUEST)
+
+            direct_bytes_resp = server.handle_message(big_str.encode("utf-8"))
+            assert isinstance(direct_bytes_resp, dict)
+            self.assertEqual(direct_bytes_resp["error"]["code"], INVALID_REQUEST)
+
+            stream_in = io.BytesIO(
+                big_str.encode("utf-8")
+                + b"\n"
+                + b'{"jsonrpc":"2.0","id":5,"method":"ping"}\n'
+            )
+            stream_out = io.BytesIO()
+            self.assertEqual(
+                serve_stdio(tmp, stdin=stream_in, stdout=stream_out, limits=tight_limits),
+                0,
+            )
+            lines = [
+                json.loads(ln)
+                for ln in stream_out.getvalue().decode("utf-8").splitlines()
+                if ln.strip()
+            ]
+            self.assertEqual(len(lines), 2)
+            self.assertEqual(lines[0]["error"]["code"], INVALID_REQUEST)
+            self.assertEqual(lines[1], {"jsonrpc": "2.0", "id": 5, "result": {}})
+
+    def test_max_budget_cap_and_max_tool_output_chars_truncation_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._populate_sample_workspace(root)
+            capped_server = CtxpackMcpServer(
+                root,
+                limits=McpJsonLimits(max_budget_cap=10_000, max_tool_output_chars=180),
+            )
+
+            # Budget above max_budget_cap -> MCP isError=True across budget-accepting tools
+            for tool_name, extra in (
+                ("ctxpack_bundle", {}),
+                ("ctxpack_slice", {"targets": ["src/service.py"]}),
+                ("ctxpack_trace", {"trace_text": '  File "src/service.py", line 8\nValueError'}),
+                ("ctxpack_diff", {"diff_text": "--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-a\n+b\n"}),
+            ):
+                resp = capped_server.handle_message(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 90,
+                        "method": "tools/call",
+                        "params": {
+                            "name": tool_name,
+                            "arguments": {"budget": 25_000, **extra},
+                        },
+                    }
+                )
+                assert isinstance(resp, dict)
+                self.assertTrue(
+                    resp["result"]["isError"],
+                    f"Expected max_budget_cap error on {tool_name}",
+                )
+
+            # Output larger than 180 chars is truncated cleanly within cap
+            bundle_resp = capped_server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 91,
+                    "method": "tools/call",
+                    "params": {"name": "ctxpack_bundle", "arguments": {}},
+                }
+            )
+            assert isinstance(bundle_resp, dict)
+            out_text = bundle_resp["result"]["content"][0]["text"]
+            self.assertLessEqual(len(out_text), 180)
+            self.assertIn("[ctxpack-mcp: output truncated", out_text)
+
+    # ------------------------------------------------------------------
+    # 4. Live tool calls: original 5 tools
     # ------------------------------------------------------------------
 
     def test_tool_ctxpack_tree_profiles_workspace_and_subpath(self) -> None:
@@ -323,7 +582,7 @@ class CtxpackMcpServerTests(unittest.TestCase):
             tool_res = resp["result"]
             self.assertFalse(tool_res["isError"])
             data = json.loads(tool_res["content"][0]["text"])
-            self.assertEqual(data["total_files"], 3)
+            self.assertEqual(data["total_files"], 5)
             self.assertGreater(data["total_tokens"], 0)
             self.assertEqual(len(data["top_files"]), 2)
             langs = {entry["language"] for entry in data["per_language"]}
@@ -382,6 +641,29 @@ class CtxpackMcpServerTests(unittest.TestCase):
             for raw_secret in secrets.values():
                 self.assertNotIn(raw_secret, serialized)
 
+    def test_bundle_xml_format_produces_valid_xml_with_redactions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            secrets = self._populate_sample_workspace(root)
+            server = CtxpackMcpServer(root)
+            resp = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 70,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "ctxpack_bundle",
+                        "arguments": {"output_format": "xml"},
+                    },
+                }
+            )
+            assert isinstance(resp, dict)
+            xml_text = resp["result"]["content"][0]["text"]
+            self.assertIn("<repository_context", xml_text)
+            self.assertIn("</repository_context>", xml_text)
+            for raw_secret in secrets.values():
+                self.assertNotIn(raw_secret, xml_text)
+
     def test_tool_ctxpack_skeleton_multi_language_and_secret_safe(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -423,7 +705,6 @@ class CtxpackMcpServerTests(unittest.TestCase):
             secrets = self._populate_sample_workspace(root)
             server = CtxpackMcpServer(root)
 
-            # Search right on top of the secret-bearing function to verify context & match redaction
             sec_resp = server.handle_message(
                 {
                     "jsonrpc": "2.0",
@@ -452,7 +733,6 @@ class CtxpackMcpServerTests(unittest.TestCase):
             self.assertIn("[REDACTED:OPENAI_KEY]", raw_json_text)
             self.assertIn("[REDACTED:AWS_KEY]", raw_json_text)
 
-            # Regex search with max_matches=1 truncation
             rx_resp = server.handle_message(
                 {
                     "jsonrpc": "2.0",
@@ -506,7 +786,6 @@ class CtxpackMcpServerTests(unittest.TestCase):
             self.assertEqual(audit["counts_by_kind"]["AWS_KEY"], 1)
             self.assertEqual(audit["counts_by_kind"]["GITHUB_TOKEN"], 1)
 
-            # Clean single-file subpath check
             clean_resp = server.handle_message(
                 {
                     "jsonrpc": "2.0",
@@ -524,10 +803,263 @@ class CtxpackMcpServerTests(unittest.TestCase):
             self.assertEqual(clean_audit["finding_count"], 0)
 
     # ------------------------------------------------------------------
-    # 4. Strict path-traversal sandboxing & tool error handling
+    # 5. Live tool calls: 3 new Round 3 tools (slice, trace, diff)
     # ------------------------------------------------------------------
 
-    def test_path_traversal_rejected_across_all_sandboxed_tools(self) -> None:
+    def test_tool_ctxpack_slice_packs_dependency_neighborhood_and_excludes_unrelated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._populate_sample_workspace(root)
+            server = CtxpackMcpServer(root)
+
+            # service.py imports engine.py; unrelated.py has no edges to either
+            resp = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 201,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "ctxpack_slice",
+                        "arguments": {
+                            "targets": ["service.py"],
+                            "hops": 1,
+                            "direction": "deps",
+                            "budget": 1200,
+                            "output_format": "json",
+                        },
+                    },
+                }
+            )
+            assert isinstance(resp, dict)
+            res = resp["result"]
+            self.assertFalse(res["isError"])
+            bundle = json.loads(res["content"][0]["text"])
+            included_paths = [f["path"] for f in bundle["files"]]
+            self.assertIn("src/service.py", included_paths)
+            self.assertIn("src/engine.py", included_paths)
+            self.assertNotIn("src/unrelated.py", included_paths)
+
+    def test_tool_ctxpack_slice_dependents_direction_and_unmatched_target_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._populate_sample_workspace(root)
+            server = CtxpackMcpServer(root)
+
+            rev_resp = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 202,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "ctxpack_slice",
+                        "arguments": {
+                            "targets": ["src/engine.py"],
+                            "hops": 1,
+                            "direction": "dependents",
+                        },
+                    },
+                }
+            )
+            assert isinstance(rev_resp, dict)
+            self.assertFalse(rev_resp["result"]["isError"])
+            md = rev_resp["result"]["content"][0]["text"]
+            self.assertIn("src/engine.py", md)
+            self.assertIn("src/service.py", md)
+            self.assertNotIn("## src/unrelated.py", md)
+
+            missing_resp = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 203,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "ctxpack_slice",
+                        "arguments": {"targets": ["no_such_module.py"]},
+                    },
+                }
+            )
+            assert isinstance(missing_resp, dict)
+            self.assertTrue(missing_resp["result"]["isError"])
+
+    def test_tool_ctxpack_trace_resolves_crash_frames_and_redacts_secrets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            secrets = self._populate_sample_workspace(root)
+            server = CtxpackMcpServer(root)
+
+            traceback_log = (
+                "Traceback (most recent call last):\n"
+                f"  # Auth header leaked: Bearer {secrets['openai_key']}\n"
+                '  File "/app/src/service.py", line 10, in run_pipeline\n'
+                "    return raw // divisor\n"
+                "ZeroDivisionError: integer division or modulo by zero\n"
+            )
+            resp = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 204,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "ctxpack_trace",
+                        "arguments": {
+                            "trace_text": traceback_log,
+                            "budget": 1500,
+                            "context_lines": 5,
+                            "output_format": "markdown",
+                        },
+                    },
+                }
+            )
+            assert isinstance(resp, dict)
+            res = resp["result"]
+            self.assertFalse(res["isError"])
+            rendered = res["content"][0]["text"]
+            self.assertIn("src/service.py", rendered)
+            self.assertIn(">>>", rendered)
+            self.assertNotIn(secrets["openai_key"], rendered)
+
+            # Empty trace_text -> MCP isError=True
+            empty_resp = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 205,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "ctxpack_trace",
+                        "arguments": {"trace_text": "   "},
+                    },
+                }
+            )
+            assert isinstance(empty_resp, dict)
+            self.assertTrue(empty_resp["result"]["isError"])
+
+    def test_tool_ctxpack_diff_surgical_patch_text_and_secret_redaction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            secrets = self._populate_sample_workspace(root)
+            server = CtxpackMcpServer(root)
+
+            leaked_key = _dyn("sk", "-proj-", "ZzYyXxWw" * 4)
+            patch_text = (
+                "diff --git a/src/service.py b/src/service.py\n"
+                "index 1111111..2222222 100644\n"
+                "--- a/src/service.py\n"
+                "+++ b/src/service.py\n"
+                "@@ -7,4 +7,5 @@ def run_pipeline(items: list[int], divisor: int) -> int:\n"
+                "     eng = ContextEngine()\n"
+                "     raw = eng.compute_score(items)\n"
+                f'+    audit_key = "{leaked_key}"\n'
+                "     return raw // divisor\n"
+            )
+            resp = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 206,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "ctxpack_diff",
+                        "arguments": {
+                            "diff_text": patch_text,
+                            "budget": 1400,
+                            "output_format": "markdown",
+                        },
+                    },
+                }
+            )
+            assert isinstance(resp, dict)
+            res = resp["result"]
+            self.assertFalse(res["isError"])
+            rendered = res["content"][0]["text"]
+            self.assertIn("src/service.py", rendered)
+            self.assertIn("def run_pipeline", rendered)
+            self.assertNotIn(leaked_key, rendered)
+            for raw_secret in secrets.values():
+                self.assertNotIn(raw_secret, rendered)
+            self.assertIn("[REDACTED:OPENAI_KEY]", rendered)
+
+    def test_tool_ctxpack_diff_live_git_repo_and_option_injection_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Non-git directory without diff_text -> clean MCP isError=True
+            non_git_server = CtxpackMcpServer(root)
+            non_git_resp = non_git_server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 207,
+                    "method": "tools/call",
+                    "params": {"name": "ctxpack_diff", "arguments": {}},
+                }
+            )
+            assert isinstance(non_git_resp, dict)
+            self.assertTrue(non_git_resp["result"]["isError"])
+
+            # Option-injection rev -> clean MCP isError=True
+            inj_resp = non_git_server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 208,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "ctxpack_diff",
+                        "arguments": {"rev": "--output=/tmp/evil"},
+                    },
+                }
+            )
+            assert isinstance(inj_resp, dict)
+            self.assertTrue(inj_resp["result"]["isError"])
+
+            # Initialize temporary git repo to exercise live git diff via ctxpack_diff
+            subprocess.run(["git", "init"], cwd=root, capture_output=True, check=True)
+            subprocess.run(
+                ["git", "config", "user.email", "test@example.com"],
+                cwd=root,
+                capture_output=True,
+                check=True,
+            )
+            subprocess.run(
+                ["git", "config", "user.name", "Test"],
+                cwd=root,
+                capture_output=True,
+                check=True,
+            )
+            (root / "calc.py").write_text(
+                "def add(a: int, b: int) -> int:\n    return a + b\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "calc.py"], cwd=root, capture_output=True, check=True)
+            subprocess.run(
+                ["git", "commit", "-m", "chore: initial"],
+                cwd=root,
+                capture_output=True,
+                check=True,
+            )
+            (root / "calc.py").write_text(
+                "def add(a: int, b: int) -> int:\n    return a + b + 1\n",
+                encoding="utf-8",
+            )
+
+            live_resp = non_git_server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 209,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "ctxpack_diff",
+                        "arguments": {"output_format": "json"},
+                    },
+                }
+            )
+            assert isinstance(live_resp, dict)
+            self.assertFalse(live_resp["result"]["isError"])
+            diff_json = json.loads(live_resp["result"]["content"][0]["text"])
+            self.assertEqual(diff_json["metadata"]["files_included"], 1)
+            self.assertEqual(diff_json["entries"][0]["rel_path"], "calc.py")
+
+    # ------------------------------------------------------------------
+    # 6. Strict path-traversal sandboxing & tool error handling
+    # ------------------------------------------------------------------
+
+    def test_path_traversal_rejected_across_all_sandboxed_tools_including_slice(self) -> None:
         with tempfile.TemporaryDirectory() as outer_tmp:
             outer = Path(outer_tmp)
             workspace = outer / "repo"
@@ -559,6 +1091,7 @@ class CtxpackMcpServerTests(unittest.TestCase):
                     ("ctxpack_bundle", {"subpath": vector}),
                     ("ctxpack_skeleton", {"paths": [vector]}),
                     ("ctxpack_audit_secrets", {"subpath": vector}),
+                    ("ctxpack_slice", {"targets": [vector]}),
                 ):
                     resp = server.handle_message(
                         {
@@ -584,7 +1117,6 @@ class CtxpackMcpServerTests(unittest.TestCase):
             self._populate_sample_workspace(root)
             server = CtxpackMcpServer(root)
 
-            # Unknown tool -> JSON-RPC -32602
             unknown_resp = server.handle_message(
                 {
                     "jsonrpc": "2.0",
@@ -596,7 +1128,6 @@ class CtxpackMcpServerTests(unittest.TestCase):
             assert isinstance(unknown_resp, dict)
             self.assertEqual(unknown_resp["error"]["code"], INVALID_PARAMS)
 
-            # Non-object arguments -> JSON-RPC -32602
             bad_args_resp = server.handle_message(
                 {
                     "jsonrpc": "2.0",
@@ -608,7 +1139,6 @@ class CtxpackMcpServerTests(unittest.TestCase):
             assert isinstance(bad_args_resp, dict)
             self.assertEqual(bad_args_resp["error"]["code"], INVALID_PARAMS)
 
-            # Additional unexpected property -> MCP isError=True
             extra_prop_resp = server.handle_message(
                 {
                     "jsonrpc": "2.0",
@@ -623,7 +1153,6 @@ class CtxpackMcpServerTests(unittest.TestCase):
             assert isinstance(extra_prop_resp, dict)
             self.assertTrue(extra_prop_resp["result"]["isError"])
 
-            # Invalid regex in ctxpack_search -> MCP isError=True
             bad_rx_resp = server.handle_message(
                 {
                     "jsonrpc": "2.0",
@@ -638,7 +1167,6 @@ class CtxpackMcpServerTests(unittest.TestCase):
             assert isinstance(bad_rx_resp, dict)
             self.assertTrue(bad_rx_resp["result"]["isError"])
 
-            # Mutually exclusive skeleton & auto_skeleton -> MCP isError=True
             conflict_resp = server.handle_message(
                 {
                     "jsonrpc": "2.0",
@@ -653,7 +1181,6 @@ class CtxpackMcpServerTests(unittest.TestCase):
             assert isinstance(conflict_resp, dict)
             self.assertTrue(conflict_resp["result"]["isError"])
 
-            # Boolean disguised as int for budget -> MCP isError=True
             bool_budget_resp = server.handle_message(
                 {
                     "jsonrpc": "2.0",
@@ -667,6 +1194,20 @@ class CtxpackMcpServerTests(unittest.TestCase):
             )
             assert isinstance(bool_budget_resp, dict)
             self.assertTrue(bool_budget_resp["result"]["isError"])
+
+            bad_dir_resp = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 355,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "ctxpack_slice",
+                        "arguments": {"targets": ["service.py"], "direction": "sideways"},
+                    },
+                }
+            )
+            assert isinstance(bad_dir_resp, dict)
+            self.assertTrue(bad_dir_resp["result"]["isError"])
 
     def test_skeleton_rejects_missing_file_or_directory_target(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -701,373 +1242,6 @@ class CtxpackMcpServerTests(unittest.TestCase):
             )
             assert isinstance(dir_resp, dict)
             self.assertTrue(dir_resp["result"]["isError"])
-
-    # ------------------------------------------------------------------
-    # 5. Resources & Prompts
-    # ------------------------------------------------------------------
-
-    def test_resources_list_and_read_profile_and_ranked_map(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            self._populate_sample_workspace(root)
-            server = CtxpackMcpServer(root)
-
-            list_resp = server.handle_message(
-                {"jsonrpc": "2.0", "id": 40, "method": "resources/list"}
-            )
-            assert isinstance(list_resp, dict)
-            resources = list_resp["result"]["resources"]
-            uris = [r["uri"] for r in resources]
-            self.assertEqual(
-                uris,
-                ["ctxpack://profile/summary", "ctxpack://map/files"],
-            )
-
-            prof_resp = server.handle_message(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 41,
-                    "method": "resources/read",
-                    "params": {"uri": "ctxpack://profile/summary"},
-                }
-            )
-            assert isinstance(prof_resp, dict)
-            prof_contents = prof_resp["result"]["contents"]
-            self.assertEqual(len(prof_contents), 1)
-            self.assertEqual(prof_contents[0]["mimeType"], "application/json")
-            prof_json = json.loads(prof_contents[0]["text"])
-            self.assertEqual(prof_json["total_files"], 5)
-            self.assertGreater(prof_json["total_tokens"], 0)
-
-            map_resp = server.handle_message(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 42,
-                    "method": "resources/read",
-                    "params": {"uri": "ctxpack://map/files"},
-                }
-            )
-            assert isinstance(map_resp, dict)
-            map_json = json.loads(map_resp["result"]["contents"][0]["text"])
-            files = map_json["files"]
-            self.assertEqual(len(files), 5)
-            self.assertEqual([f["rank"] for f in files], [1, 2, 3, 4, 5])
-            token_seq = [f["tokens"] for f in files]
-            self.assertEqual(token_seq, sorted(token_seq, reverse=True))
-
-            unknown_uri_resp = server.handle_message(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 43,
-                    "method": "resources/read",
-                    "params": {"uri": "ctxpack://unknown/resource"},
-                }
-            )
-            assert isinstance(unknown_uri_resp, dict)
-            self.assertEqual(unknown_uri_resp["error"]["code"], INVALID_PARAMS)
-
-    def test_prompts_list_and_get_structured_templates(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            server = CtxpackMcpServer(root)
-
-            list_resp = server.handle_message(
-                {"jsonrpc": "2.0", "id": 50, "method": "prompts/list"}
-            )
-            assert isinstance(list_resp, dict)
-            prompts = list_resp["result"]["prompts"]
-            self.assertEqual(
-                [p["name"] for p in prompts],
-                ["architecture-review", "bug-investigation"],
-            )
-
-            arch_resp = server.handle_message(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 51,
-                    "method": "prompts/get",
-                    "params": {
-                        "name": "architecture-review",
-                        "arguments": {
-                            "focus_area": "src/ctxpack",
-                            "token_budget": "128000",
-                        },
-                    },
-                }
-            )
-            assert isinstance(arch_resp, dict)
-            arch_msg = arch_resp["result"]["messages"][0]
-            self.assertEqual(arch_msg["role"], "user")
-            self.assertIn("src/ctxpack", arch_msg["content"]["text"])
-            self.assertIn("128000", arch_msg["content"]["text"])
-
-            bug_resp = server.handle_message(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 52,
-                    "method": "prompts/get",
-                    "params": {
-                        "name": "bug-investigation",
-                        "arguments": {
-                            "symptom": "KeyError in parser stage",
-                            "suspect_path": "src/engine.py",
-                        },
-                    },
-                }
-            )
-            assert isinstance(bug_resp, dict)
-            bug_text = bug_resp["result"]["messages"][0]["content"]["text"]
-            self.assertIn("KeyError in parser stage", bug_text)
-            self.assertIn("src/engine.py", bug_text)
-
-            bad_prompt = server.handle_message(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 53,
-                    "method": "prompts/get",
-                    "params": {"name": "unknown-prompt"},
-                }
-            )
-            assert isinstance(bad_prompt, dict)
-            self.assertEqual(bad_prompt["error"]["code"], INVALID_PARAMS)
-
-    # ------------------------------------------------------------------
-    # 6. JSON-RPC 2.0 error codes & batch handling
-    # ------------------------------------------------------------------
-
-    def test_malformed_json_returns_parse_error_32700(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            server = CtxpackMcpServer(tmp)
-            resp_str = server.handle_message("{broken json")
-            assert isinstance(resp_str, dict)
-            self.assertEqual(resp_str["error"]["code"], PARSE_ERROR)
-            self.assertIsNone(resp_str["id"])
-
-            resp_bytes = server.handle_message(b"\xff\xfeinvalid-utf8")
-            assert isinstance(resp_bytes, dict)
-            self.assertEqual(resp_bytes["error"]["code"], PARSE_ERROR)
-
-    def test_unknown_method_returns_32601_and_invalid_requests_return_32600(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            server = CtxpackMcpServer(tmp)
-
-            unknown = server.handle_message(
-                {"jsonrpc": "2.0", "id": 60, "method": "custom/doesNotExist"}
-            )
-            assert isinstance(unknown, dict)
-            self.assertEqual(unknown["id"], 60)
-            self.assertEqual(unknown["error"]["code"], METHOD_NOT_FOUND)
-
-            bad_ver = server.handle_message(
-                {"jsonrpc": "1.0", "id": 61, "method": "ping"}
-            )
-            assert isinstance(bad_ver, dict)
-            self.assertEqual(bad_ver["error"]["code"], INVALID_REQUEST)
-
-            bool_id = server.handle_message(
-                {"jsonrpc": "2.0", "id": True, "method": "ping"}
-            )
-            assert isinstance(bool_id, dict)
-            self.assertEqual(bool_id["error"]["code"], INVALID_REQUEST)
-            self.assertIsNone(bool_id["id"])
-
-            empty_batch = server.handle_message([])
-            assert isinstance(empty_batch, dict)
-            self.assertEqual(empty_batch["error"]["code"], INVALID_REQUEST)
-
-            non_obj_params = server.handle_message(
-                {"jsonrpc": "2.0", "id": 62, "method": "tools/list", "params": [1, 2]}
-            )
-            assert isinstance(non_obj_params, dict)
-            self.assertEqual(non_obj_params["error"]["code"], INVALID_PARAMS)
-
-    def test_batch_requests_skip_notifications_and_preserve_request_ids(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            server = CtxpackMcpServer(tmp)
-            batch_resp = server.handle_message(
-                [
-                    {"jsonrpc": "2.0", "id": 1, "method": "ping"},
-                    {"jsonrpc": "2.0", "method": "notifications/initialized"},
-                    {"jsonrpc": "2.0", "id": 2, "method": "resources/templates/list"},
-                ]
-            )
-            assert isinstance(batch_resp, list)
-            self.assertEqual(len(batch_resp), 2)
-            self.assertEqual(batch_resp[0]["id"], 1)
-            self.assertEqual(batch_resp[1]["id"], 2)
-            self.assertEqual(batch_resp[1]["result"], {"resourceTemplates": []})
-
-            # Notification-only batch emits None
-            notif_only = server.handle_message(
-                [{"jsonrpc": "2.0", "method": "notifications/initialized"}]
-            )
-            self.assertIsNone(notif_only)
-
-    # ------------------------------------------------------------------
-    # 7. serve_stdio over BytesIO: newline-delimited & Content-Length framing
-    # ------------------------------------------------------------------
-
-    def test_serve_stdio_newline_delimited_framing_zero_stdout_noise(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            self._populate_sample_workspace(root)
-
-            requests = [
-                {
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {"protocolVersion": PROTOCOL_VERSION},
-                },
-                {"jsonrpc": "2.0", "method": "notifications/initialized"},
-                {"jsonrpc": "2.0", "id": 2, "method": "ping"},
-                {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
-                {
-                    "jsonrpc": "2.0",
-                    "id": 4,
-                    "method": "tools/call",
-                    "params": {"name": "ctxpack_tree", "arguments": {"top": 3}},
-                },
-            ]
-            raw_in = ("\n".join(json.dumps(r) for r in requests) + "\n").encode("utf-8")
-            stdin = io.BytesIO(raw_in)
-            stdout = io.BytesIO()
-
-            exit_code = serve_stdio(root, stdin=stdin, stdout=stdout)
-            self.assertEqual(exit_code, 0)
-
-            output_text = stdout.getvalue().decode("utf-8")
-            self.assertNotIn("Content-Length:", output_text)
-            lines = [ln for ln in output_text.splitlines() if ln.strip()]
-            # 5 inputs minus 1 notification = 4 clean single-line JSON-RPC responses
-            self.assertEqual(len(lines), 4)
-            decoded = [json.loads(ln) for ln in lines]
-            self.assertEqual([msg["id"] for msg in decoded], [1, 2, 3, 4])
-            self.assertEqual(len(decoded[2]["result"]["tools"]), 5)
-
-    def test_serve_stdio_content_length_header_framing_with_multiline_unicode_json(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            self._populate_sample_workspace(root)
-
-            frames = b"".join(
-                [
-                    _encode_content_length_frame(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": 101,
-                            "method": "initialize",
-                            "params": {
-                                "protocolVersion": "2024-11-05",
-                                "clientInfo": {"name": "lsp-probe-λ", "version": "1.0"},
-                            },
-                        },
-                        extra_headers=("Content-Type: application/vscode-jsonrpc; charset=utf-8",),
-                    ),
-                    _encode_content_length_frame(
-                        {"jsonrpc": "2.0", "method": "notifications/initialized"}
-                    ),
-                    _encode_content_length_frame(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": 102,
-                            "method": "prompts/get",
-                            "params": {
-                                "name": "bug-investigation",
-                                "arguments": {"symptom": "Unicode café crash — λ"},
-                            },
-                        }
-                    ),
-                ]
-            )
-            stdin = io.BytesIO(frames)
-            stdout = io.BytesIO()
-
-            exit_code = serve_stdio(root, stdin=stdin, stdout=stdout)
-            self.assertEqual(exit_code, 0)
-
-            raw_out = stdout.getvalue()
-            self.assertTrue(raw_out.startswith(b"Content-Length: "))
-            responses = _decode_content_length_frames(raw_out)
-            self.assertEqual(len(responses), 2)
-            self.assertEqual(responses[0]["id"], 101)
-            self.assertEqual(responses[1]["id"], 102)
-            self.assertIn(
-                "Unicode café crash — λ",
-                responses[1]["result"]["messages"][0]["content"]["text"],
-            )
-
-    def test_serve_stdio_mixed_framing_bom_and_parse_error_recovery(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            # 1) UTF-8 BOM + malformed line -> line-framed -32700
-            # 2) Valid line-framed ping -> line-framed result
-            # 3) Content-Length framed ping -> Content-Length framed result
-            part1 = "\ufeff{not-json}\n".encode("utf-8")
-            part2 = b'{"jsonrpc":"2.0","id":7,"method":"ping"}\n'
-            part3 = _encode_content_length_frame(
-                {"jsonrpc": "2.0", "id": 8, "method": "ping"}
-            )
-            stdin = io.BytesIO(part1 + part2 + part3)
-            stdout = io.BytesIO()
-
-            exit_code = serve_stdio(tmp, stdin=stdin, stdout=stdout)
-            self.assertEqual(exit_code, 0)
-
-            out_stream = io.BytesIO(stdout.getvalue())
-            line1 = json.loads(out_stream.readline().decode("utf-8"))
-            self.assertEqual(line1["error"]["code"], PARSE_ERROR)
-
-            line2 = json.loads(out_stream.readline().decode("utf-8"))
-            self.assertEqual(line2["id"], 7)
-            self.assertEqual(line2["result"], {})
-
-            rem = out_stream.read()
-            self.assertTrue(rem.startswith(b"Content-Length: "))
-            cl_resps = _decode_content_length_frames(rem)
-            self.assertEqual(len(cl_resps), 1)
-            self.assertEqual(cl_resps[0]["id"], 8)
-
-    def test_serve_stdio_invalid_content_length_header_emits_parse_error(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            bad_frame = b"Content-Length: not-an-int\r\n\r\n"
-            stdin = io.BytesIO(bad_frame)
-            stdout = io.BytesIO()
-
-            exit_code = serve_stdio(tmp, stdin=stdin, stdout=stdout)
-            self.assertEqual(exit_code, 0)
-            decoded = _decode_content_length_frames(stdout.getvalue())
-            self.assertEqual(len(decoded), 1)
-            self.assertEqual(decoded[0]["error"]["code"], PARSE_ERROR)
-
-    def test_initialize_without_params_uses_default_protocol_version(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            server = CtxpackMcpServer(tmp)
-            resp = server.handle_message({"jsonrpc": "2.0", "id": 99, "method": "initialize"})
-            assert isinstance(resp, dict)
-            self.assertEqual(resp["result"]["protocolVersion"], PROTOCOL_VERSION)
-
-    def test_bundle_xml_format_produces_valid_xml_with_redactions(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            secrets = self._populate_sample_workspace(root)
-            server = CtxpackMcpServer(root)
-            resp = server.handle_message(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 70,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "ctxpack_bundle",
-                        "arguments": {"output_format": "xml"},
-                    },
-                }
-            )
-            assert isinstance(resp, dict)
-            xml_text = resp["result"]["content"][0]["text"]
-            self.assertIn("<repository_context", xml_text)
-            self.assertIn("</repository_context>", xml_text)
-            for raw_secret in secrets.values():
-                self.assertNotIn(raw_secret, xml_text)
 
     def test_tree_exclude_glob_and_nonexistent_subpath_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1140,7 +1314,7 @@ class CtxpackMcpServerTests(unittest.TestCase):
                     "params": {
                         "name": "ctxpack_search",
                         "arguments": {
-                            "pattern": "compute_score",
+                            "pattern": "def compute_score",
                             "context_lines": 0,
                         },
                     },
@@ -1202,6 +1376,144 @@ class CtxpackMcpServerTests(unittest.TestCase):
             self.assertTrue(data["clean"])
             self.assertEqual(data["finding_count"], 0)
 
+    # ------------------------------------------------------------------
+    # 7. Resources & Prompts
+    # ------------------------------------------------------------------
+
+    def test_resources_list_and_read_profile_and_ranked_map(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._populate_sample_workspace(root)
+            server = CtxpackMcpServer(root)
+
+            list_resp = server.handle_message(
+                {"jsonrpc": "2.0", "id": 40, "method": "resources/list"}
+            )
+            assert isinstance(list_resp, dict)
+            resources = list_resp["result"]["resources"]
+            uris = [r["uri"] for r in resources]
+            self.assertEqual(
+                uris,
+                ["ctxpack://profile/summary", "ctxpack://map/files"],
+            )
+
+            prof_resp = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 41,
+                    "method": "resources/read",
+                    "params": {"uri": "ctxpack://profile/summary"},
+                }
+            )
+            assert isinstance(prof_resp, dict)
+            prof_contents = prof_resp["result"]["contents"]
+            self.assertEqual(len(prof_contents), 1)
+            self.assertEqual(prof_contents[0]["mimeType"], "application/json")
+            prof_json = json.loads(prof_contents[0]["text"])
+            self.assertEqual(prof_json["total_files"], 7)
+            self.assertGreater(prof_json["total_tokens"], 0)
+
+            map_resp = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 42,
+                    "method": "resources/read",
+                    "params": {"uri": "ctxpack://map/files"},
+                }
+            )
+            assert isinstance(map_resp, dict)
+            map_json = json.loads(map_resp["result"]["contents"][0]["text"])
+            files = map_json["files"]
+            self.assertEqual(len(files), 7)
+            self.assertEqual([f["rank"] for f in files], [1, 2, 3, 4, 5, 6, 7])
+            token_seq = [f["tokens"] for f in files]
+            self.assertEqual(token_seq, sorted(token_seq, reverse=True))
+
+            unknown_uri_resp = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 43,
+                    "method": "resources/read",
+                    "params": {"uri": "ctxpack://unknown/resource"},
+                }
+            )
+            assert isinstance(unknown_uri_resp, dict)
+            self.assertEqual(unknown_uri_resp["error"]["code"], INVALID_PARAMS)
+
+    def test_resources_read_rejects_missing_uri_with_32602(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            server = CtxpackMcpServer(tmp)
+            resp = server.handle_message(
+                {"jsonrpc": "2.0", "id": 79, "method": "resources/read", "params": {}}
+            )
+            assert isinstance(resp, dict)
+            self.assertEqual(resp["error"]["code"], INVALID_PARAMS)
+
+    def test_prompts_list_and_get_structured_templates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            server = CtxpackMcpServer(root)
+
+            list_resp = server.handle_message(
+                {"jsonrpc": "2.0", "id": 50, "method": "prompts/list"}
+            )
+            assert isinstance(list_resp, dict)
+            prompts = list_resp["result"]["prompts"]
+            self.assertEqual(
+                [p["name"] for p in prompts],
+                ["architecture-review", "bug-investigation"],
+            )
+
+            arch_resp = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 51,
+                    "method": "prompts/get",
+                    "params": {
+                        "name": "architecture-review",
+                        "arguments": {
+                            "focus_area": "src/ctxpack",
+                            "token_budget": "128000",
+                        },
+                    },
+                }
+            )
+            assert isinstance(arch_resp, dict)
+            arch_msg = arch_resp["result"]["messages"][0]
+            self.assertEqual(arch_msg["role"], "user")
+            self.assertIn("src/ctxpack", arch_msg["content"]["text"])
+            self.assertIn("128000", arch_msg["content"]["text"])
+
+            bug_resp = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 52,
+                    "method": "prompts/get",
+                    "params": {
+                        "name": "bug-investigation",
+                        "arguments": {
+                            "symptom": "KeyError in parser stage",
+                            "suspect_path": "src/engine.py",
+                        },
+                    },
+                }
+            )
+            assert isinstance(bug_resp, dict)
+            bug_text = bug_resp["result"]["messages"][0]["content"]["text"]
+            self.assertIn("KeyError in parser stage", bug_text)
+            self.assertIn("src/engine.py", bug_text)
+
+            bad_prompt = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 53,
+                    "method": "prompts/get",
+                    "params": {"name": "unknown-prompt"},
+                }
+            )
+            assert isinstance(bad_prompt, dict)
+            self.assertEqual(bad_prompt["error"]["code"], INVALID_PARAMS)
+
     def test_prompts_get_default_arguments_and_invalid_arguments_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             server = CtxpackMcpServer(tmp)
@@ -1228,14 +1540,208 @@ class CtxpackMcpServerTests(unittest.TestCase):
             assert isinstance(bad_args, dict)
             self.assertEqual(bad_args["error"]["code"], INVALID_PARAMS)
 
-    def test_resources_read_rejects_missing_uri_with_32602(self) -> None:
+    # ------------------------------------------------------------------
+    # 8. JSON-RPC 2.0 error codes & batch handling
+    # ------------------------------------------------------------------
+
+    def test_malformed_json_returns_parse_error_32700(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             server = CtxpackMcpServer(tmp)
-            resp = server.handle_message(
-                {"jsonrpc": "2.0", "id": 79, "method": "resources/read", "params": {}}
+            resp_str = server.handle_message("{broken json")
+            assert isinstance(resp_str, dict)
+            self.assertEqual(resp_str["error"]["code"], PARSE_ERROR)
+            self.assertIsNone(resp_str["id"])
+
+            resp_bytes = server.handle_message(b"\xff\xfeinvalid-utf8")
+            assert isinstance(resp_bytes, dict)
+            self.assertEqual(resp_bytes["error"]["code"], PARSE_ERROR)
+
+    def test_unknown_method_returns_32601_and_invalid_requests_return_32600(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            server = CtxpackMcpServer(tmp)
+
+            unknown = server.handle_message(
+                {"jsonrpc": "2.0", "id": 60, "method": "custom/doesNotExist"}
             )
-            assert isinstance(resp, dict)
-            self.assertEqual(resp["error"]["code"], INVALID_PARAMS)
+            assert isinstance(unknown, dict)
+            self.assertEqual(unknown["id"], 60)
+            self.assertEqual(unknown["error"]["code"], METHOD_NOT_FOUND)
+
+            bad_ver = server.handle_message(
+                {"jsonrpc": "1.0", "id": 61, "method": "ping"}
+            )
+            assert isinstance(bad_ver, dict)
+            self.assertEqual(bad_ver["error"]["code"], INVALID_REQUEST)
+
+            bool_id = server.handle_message(
+                {"jsonrpc": "2.0", "id": True, "method": "ping"}
+            )
+            assert isinstance(bool_id, dict)
+            self.assertEqual(bool_id["error"]["code"], INVALID_REQUEST)
+            self.assertIsNone(bool_id["id"])
+
+            empty_batch = server.handle_message([])
+            assert isinstance(empty_batch, dict)
+            self.assertEqual(empty_batch["error"]["code"], INVALID_REQUEST)
+
+            non_obj_params = server.handle_message(
+                {"jsonrpc": "2.0", "id": 62, "method": "tools/list", "params": [1, 2]}
+            )
+            assert isinstance(non_obj_params, dict)
+            self.assertEqual(non_obj_params["error"]["code"], INVALID_PARAMS)
+
+    def test_batch_requests_skip_notifications_and_preserve_request_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            server = CtxpackMcpServer(tmp)
+            batch_resp = server.handle_message(
+                [
+                    {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                    {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                    {"jsonrpc": "2.0", "id": 2, "method": "resources/templates/list"},
+                ]
+            )
+            assert isinstance(batch_resp, list)
+            self.assertEqual(len(batch_resp), 2)
+            self.assertEqual(batch_resp[0]["id"], 1)
+            self.assertEqual(batch_resp[1]["id"], 2)
+            self.assertEqual(batch_resp[1]["result"], {"resourceTemplates": []})
+
+            notif_only = server.handle_message(
+                [{"jsonrpc": "2.0", "method": "notifications/initialized"}]
+            )
+            self.assertIsNone(notif_only)
+
+    # ------------------------------------------------------------------
+    # 9. serve_stdio over BytesIO: newline-delimited & Content-Length framing
+    # ------------------------------------------------------------------
+
+    def test_serve_stdio_newline_delimited_framing_zero_stdout_noise(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._populate_sample_workspace(root)
+
+            requests = [
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": PROTOCOL_VERSION},
+                },
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "ping"},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {"name": "ctxpack_tree", "arguments": {"top": 3}},
+                },
+            ]
+            raw_in = ("\n".join(json.dumps(r) for r in requests) + "\n").encode("utf-8")
+            stdin = io.BytesIO(raw_in)
+            stdout = io.BytesIO()
+
+            exit_code = serve_stdio(root, stdin=stdin, stdout=stdout)
+            self.assertEqual(exit_code, 0)
+
+            output_text = stdout.getvalue().decode("utf-8")
+            self.assertNotIn("Content-Length:", output_text)
+            lines = [ln for ln in output_text.splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 4)
+            decoded = [json.loads(ln) for ln in lines]
+            self.assertEqual([msg["id"] for msg in decoded], [1, 2, 3, 4])
+            self.assertEqual(len(decoded[2]["result"]["tools"]), 8)
+
+    def test_serve_stdio_content_length_header_framing_with_multiline_unicode_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._populate_sample_workspace(root)
+
+            frames = b"".join(
+                [
+                    _encode_content_length_frame(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 101,
+                            "method": "initialize",
+                            "params": {
+                                "protocolVersion": "2024-11-05",
+                                "clientInfo": {"name": "lsp-probe-λ", "version": "1.0"},
+                            },
+                        },
+                        extra_headers=("Content-Type: application/vscode-jsonrpc; charset=utf-8",),
+                    ),
+                    _encode_content_length_frame(
+                        {"jsonrpc": "2.0", "method": "notifications/initialized"}
+                    ),
+                    _encode_content_length_frame(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 102,
+                            "method": "prompts/get",
+                            "params": {
+                                "name": "bug-investigation",
+                                "arguments": {"symptom": "Unicode café crash — λ"},
+                            },
+                        }
+                    ),
+                ]
+            )
+            stdin = io.BytesIO(frames)
+            stdout = io.BytesIO()
+
+            exit_code = serve_stdio(root, stdin=stdin, stdout=stdout)
+            self.assertEqual(exit_code, 0)
+
+            raw_out = stdout.getvalue()
+            self.assertTrue(raw_out.startswith(b"Content-Length: "))
+            responses = _decode_content_length_frames(raw_out)
+            self.assertEqual(len(responses), 2)
+            self.assertEqual(responses[0]["id"], 101)
+            self.assertEqual(responses[1]["id"], 102)
+            self.assertIn(
+                "Unicode café crash — λ",
+                responses[1]["result"]["messages"][0]["content"]["text"],
+            )
+
+    def test_serve_stdio_mixed_framing_bom_and_parse_error_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            part1 = "\ufeff{not-json}\n".encode("utf-8")
+            part2 = b'{"jsonrpc":"2.0","id":7,"method":"ping"}\n'
+            part3 = _encode_content_length_frame(
+                {"jsonrpc": "2.0", "id": 8, "method": "ping"}
+            )
+            stdin = io.BytesIO(part1 + part2 + part3)
+            stdout = io.BytesIO()
+
+            exit_code = serve_stdio(tmp, stdin=stdin, stdout=stdout)
+            self.assertEqual(exit_code, 0)
+
+            out_stream = io.BytesIO(stdout.getvalue())
+            line1 = json.loads(out_stream.readline().decode("utf-8"))
+            self.assertEqual(line1["error"]["code"], PARSE_ERROR)
+
+            line2 = json.loads(out_stream.readline().decode("utf-8"))
+            self.assertEqual(line2["id"], 7)
+            self.assertEqual(line2["result"], {})
+
+            rem = out_stream.read()
+            self.assertTrue(rem.startswith(b"Content-Length: "))
+            cl_resps = _decode_content_length_frames(rem)
+            self.assertEqual(len(cl_resps), 1)
+            self.assertEqual(cl_resps[0]["id"], 8)
+
+    def test_serve_stdio_invalid_content_length_header_emits_parse_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_frame = b"Content-Length: not-an-int\r\n\r\n"
+            stdin = io.BytesIO(bad_frame)
+            stdout = io.BytesIO()
+
+            exit_code = serve_stdio(tmp, stdin=stdin, stdout=stdout)
+            self.assertEqual(exit_code, 0)
+            decoded = _decode_content_length_frames(stdout.getvalue())
+            self.assertEqual(len(decoded), 1)
+            self.assertEqual(decoded[0]["error"]["code"], PARSE_ERROR)
 
     def test_serve_stdio_truncated_content_length_body_emits_parse_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import io
 import json
 from pathlib import Path
 import re
@@ -11,11 +12,14 @@ import sys
 from typing import Any, BinaryIO, Literal, Sequence, TextIO
 
 from ctxpack import __version__
-from ctxpack.packer import BundleFormat, PackOptions, pack_repository
+from ctxpack.git_ctx import build_diff_bundle
+from ctxpack.graph import SliceDirection, build_dependency_graph, slice_around
+from ctxpack.packer import BundleFormat, PackOptions, pack_files, pack_repository
 from ctxpack.redactor import audit_files_for_secrets, redact_secrets
 from ctxpack.scanner import ScanOptions, ScannedFile, scan_repository
 from ctxpack.skeleton import skeletonize
 from ctxpack.tokenizer import TokenProfile, profile_files
+from ctxpack.trace import pack_trace_from_repo
 
 PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS: frozenset[str] = frozenset({"2024-11-05", "2025-03-26"})
@@ -27,6 +31,11 @@ METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602
 INTERNAL_ERROR = -32603
 
+DEFAULT_MAX_FRAME_BYTES = 4_194_304
+DEFAULT_MAX_JSON_DEPTH = 32
+DEFAULT_MAX_BUDGET_CAP = 2_000_000
+DEFAULT_MAX_TOOL_OUTPUT_CHARS = 400_000
+
 RESOURCE_PROFILE_SUMMARY_URI = "ctxpack://profile/summary"
 RESOURCE_MAP_FILES_URI = "ctxpack://map/files"
 
@@ -35,9 +44,32 @@ PROMPT_BUG_INVESTIGATION = "bug-investigation"
 
 FramingMode = Literal["line", "content-length"]
 
-_MAX_MESSAGE_BYTES = 32 * 1024 * 1024
+_MAX_HEADER_COUNT = 64
+_MAX_HEADER_LINE_BYTES = 8192
+_DRAIN_CHUNK_BYTES = 65536
 _HEADER_START_RE = re.compile(rb"^(?:content-length|content-type)\s*:", re.IGNORECASE)
 _VALID_BUNDLE_FORMATS: frozenset[str] = frozenset({"markdown", "xml", "json"})
+_VALID_SLICE_DIRECTIONS: frozenset[str] = frozenset({"both", "deps", "dependents"})
+
+
+@dataclass(slots=True, frozen=True)
+class McpJsonLimits:
+    """Hard protocol frame, JSON nesting depth, token budget, and output caps."""
+
+    max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES
+    max_json_depth: int = DEFAULT_MAX_JSON_DEPTH
+    max_budget_cap: int = DEFAULT_MAX_BUDGET_CAP
+    max_tool_output_chars: int = DEFAULT_MAX_TOOL_OUTPUT_CHARS
+
+    def __post_init__(self) -> None:
+        if isinstance(self.max_frame_bytes, bool) or self.max_frame_bytes <= 0:
+            raise ValueError("max_frame_bytes must be a positive integer")
+        if isinstance(self.max_json_depth, bool) or self.max_json_depth <= 0:
+            raise ValueError("max_json_depth must be a positive integer")
+        if isinstance(self.max_budget_cap, bool) or self.max_budget_cap <= 0:
+            raise ValueError("max_budget_cap must be a positive integer")
+        if isinstance(self.max_tool_output_chars, bool) or self.max_tool_output_chars <= 0:
+            raise ValueError("max_tool_output_chars must be a positive integer")
 
 
 class _JsonRpcError(Exception):
@@ -61,10 +93,91 @@ class _FramedInput:
     raw_bytes: bytes
     framing: FramingMode
     protocol_error: str | None = None
+    error_code: int = PARSE_ERROR
+
+
+def _check_raw_json_depth(text: str, max_depth: int) -> int:
+    """Iteratively scan raw JSON text and raise _JsonRpcError(-32600) if nesting > max_depth."""
+    in_string = False
+    escape = False
+    depth = 0
+    observed_max = 0
+
+    for ch in text:
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+
+        if ch == '"':
+            in_string = True
+        elif ch == "{" or ch == "[":
+            depth += 1
+            if depth > max_depth:
+                raise _JsonRpcError(
+                    INVALID_REQUEST,
+                    f"Invalid Request: JSON nesting depth exceeds max_json_depth ({max_depth}).",
+                )
+            if depth > observed_max:
+                observed_max = depth
+        elif ch == "}" or ch == "]":
+            if depth > 0:
+                depth -= 1
+
+    return observed_max
+
+
+def _check_parsed_json_depth(root_value: Any, max_depth: int) -> int:
+    """Iteratively verify nesting depth of a pre-parsed dict/list without recursion."""
+    if not isinstance(root_value, (dict, list)):
+        return 0
+
+    observed_max = 0
+    # Track active ancestor container ids along paths using enter/exit markers
+    active_ids: set[int] = set()
+    stack: list[tuple[Any, int, bool]] = [(root_value, 1, False)]
+
+    while stack:
+        current, depth, exiting = stack.pop()
+        obj_id = id(current)
+        if exiting:
+            active_ids.discard(obj_id)
+            continue
+
+        if depth > max_depth:
+            raise _JsonRpcError(
+                INVALID_REQUEST,
+                f"Invalid Request: JSON nesting depth exceeds max_json_depth ({max_depth}).",
+            )
+        if obj_id in active_ids:
+            raise _JsonRpcError(
+                INVALID_REQUEST,
+                "Invalid Request: cyclic container reference in message.",
+            )
+        if depth > observed_max:
+            observed_max = depth
+
+        active_ids.add(obj_id)
+        stack.append((current, depth, True))
+
+        if isinstance(current, dict):
+            for val in current.values():
+                if isinstance(val, (dict, list)):
+                    stack.append((val, depth + 1, False))
+        elif isinstance(current, list):
+            for item in current:
+                if isinstance(item, (dict, list)):
+                    stack.append((item, depth + 1, False))
+
+    return observed_max
 
 
 def _build_tool_definitions() -> list[dict[str, Any]]:
-    """Return fresh strict JSON Schema definitions for all 5 ctxpack MCP tools."""
+    """Return fresh strict JSON Schema definitions for all 8 ctxpack MCP tools."""
     return [
         {
             "name": "ctxpack_tree",
@@ -266,6 +379,140 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                 "additionalProperties": False,
             },
         },
+        {
+            "name": "ctxpack_slice",
+            "description": (
+                "Compute an N-hop dependency graph blast-radius slice around target "
+                "file(s) and pack the sliced modules into a secret-redacted context bundle."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "targets": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "Non-empty list of relative file paths or unambiguous path "
+                            "suffixes inside the workspace to slice around."
+                        ),
+                    },
+                    "hops": {
+                        "type": "integer",
+                        "description": (
+                            "Maximum dependency graph hop distance from targets "
+                            "(0-10, default 2)."
+                        ),
+                    },
+                    "direction": {
+                        "type": "string",
+                        "enum": ["both", "deps", "dependents"],
+                        "description": (
+                            "Graph traversal direction: 'both' (default), 'deps' "
+                            "(imports), or 'dependents' (importers)."
+                        ),
+                    },
+                    "budget": {
+                        "type": "integer",
+                        "description": (
+                            "Optional positive token budget cap for the sliced context bundle."
+                        ),
+                    },
+                    "output_format": {
+                        "type": "string",
+                        "enum": ["markdown", "xml", "json"],
+                        "description": (
+                            "Bundle serialization format: 'markdown' (default), 'xml', or 'json'."
+                        ),
+                    },
+                },
+                "required": ["targets"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "ctxpack_trace",
+            "description": (
+                "Parse a multi-language stack trace or compiler error log and pack "
+                "root-cause enclosing source functions and skeletons into a debug bundle."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "trace_text": {
+                        "type": "string",
+                        "description": (
+                            "Non-empty crash traceback, panic log, or compiler error text."
+                        ),
+                    },
+                    "budget": {
+                        "type": "integer",
+                        "description": (
+                            "Optional positive token budget cap for the debug bundle."
+                        ),
+                    },
+                    "context_lines": {
+                        "type": "integer",
+                        "description": (
+                            "Surrounding source lines around each crash frame (0-30, default 8)."
+                        ),
+                    },
+                    "output_format": {
+                        "type": "string",
+                        "enum": ["markdown", "xml", "json"],
+                        "description": (
+                            "Bundle serialization format: 'markdown' (default), 'xml', or 'json'."
+                        ),
+                    },
+                },
+                "required": ["trace_text"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "ctxpack_diff",
+            "description": (
+                "Build a surgical git diff or patch review bundle combining unified hunks, "
+                "enclosing AST or brace functions, and secret redaction."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "rev": {
+                        "type": "string",
+                        "description": (
+                            "Optional git revision or range to diff (for example 'HEAD~1..HEAD')."
+                        ),
+                    },
+                    "staged": {
+                        "type": "boolean",
+                        "description": (
+                            "Inspect staged git index changes (--cached) when true (default false)."
+                        ),
+                    },
+                    "diff_text": {
+                        "type": "string",
+                        "description": (
+                            "Optional raw unified diff patch text instead of running git diff."
+                        ),
+                    },
+                    "budget": {
+                        "type": "integer",
+                        "description": (
+                            "Optional positive token budget cap for the surgical diff bundle."
+                        ),
+                    },
+                    "output_format": {
+                        "type": "string",
+                        "enum": ["markdown", "xml", "json"],
+                        "description": (
+                            "Bundle serialization format: 'markdown' (default), 'xml', or 'json'."
+                        ),
+                    },
+                },
+                "required": [],
+                "additionalProperties": False,
+            },
+        },
     ]
 
 
@@ -419,6 +666,16 @@ def _validate_strict_bool(value: Any, field_name: str) -> bool:
     return value
 
 
+def _validate_output_format(raw_value: Any) -> BundleFormat:
+    if raw_value is None:
+        return "markdown"
+    if not isinstance(raw_value, str) or raw_value not in _VALID_BUNDLE_FORMATS:
+        raise _ToolExecutionError(
+            "Argument 'output_format' must be one of 'markdown', 'xml', or 'json'."
+        )
+    return raw_value  # type: ignore[return-value]
+
+
 def _serialize_profile_summary(
     root_name: str,
     subpath: str,
@@ -473,6 +730,7 @@ class CtxpackMcpServer:
     """Zero-dependency Model Context Protocol (MCP) JSON-RPC 2.0 server for ctxpack."""
 
     root: Path
+    limits: McpJsonLimits
     verbose: bool
     stderr: TextIO | None
     initialized: bool
@@ -481,10 +739,12 @@ class CtxpackMcpServer:
         self,
         root: str | Path = ".",
         *,
+        limits: McpJsonLimits | None = None,
         verbose: bool = False,
         stderr: TextIO | None = None,
     ) -> None:
         self.root = Path(root).resolve()
+        self.limits = limits if limits is not None else McpJsonLimits()
         self.verbose = verbose
         self.stderr = stderr
         self.initialized = False
@@ -499,6 +759,32 @@ class CtxpackMcpServer:
             err_stream.flush()
         except OSError:
             pass
+
+    def _make_bounded_tool_result(self, text: str, *, is_error: bool = False) -> dict[str, Any]:
+        """Return MCP tool result enforcing self.limits.max_tool_output_chars."""
+        cap = self.limits.max_tool_output_chars
+        if len(text) > cap:
+            provisional_omitted = len(text) - cap
+            notice = (
+                f"\n... [ctxpack-mcp: output truncated at {cap} chars; "
+                f"{provisional_omitted}+ chars omitted]"
+            )
+            if cap > len(notice) + 16:
+                keep = cap - len(notice)
+                text = text[:keep] + notice
+            else:
+                text = text[:cap]
+        return _make_tool_result(text, is_error=is_error)
+
+    def _validate_budget_arg(self, raw_budget: Any) -> int | None:
+        if raw_budget is None:
+            return None
+        return _validate_strict_int(
+            raw_budget,
+            "budget",
+            minimum=1,
+            maximum=self.limits.max_budget_cap,
+        )
 
     def _resolve_sandboxed_path(self, raw_path: str | None, *, allow_root: bool) -> Path:
         """Resolve a user-supplied relative path strictly inside self.root."""
@@ -550,6 +836,36 @@ class CtxpackMcpServer:
 
         return resolved
 
+    def _validate_sandboxed_slice_target(self, raw_target: str) -> str:
+        """Validate a slice target path or suffix without allowing workspace escape."""
+        if "\x00" in raw_target:
+            raise _ToolExecutionError("Invalid target path containing NUL byte.")
+        stripped = raw_target.strip()
+        if not stripped or stripped == ".":
+            raise _ToolExecutionError("Slice target must be a non-empty file path or suffix.")
+        if stripped.startswith(("/", "\\")):
+            raise _ToolExecutionError(
+                f"Path traversal rejected: '{raw_target}' must be relative to workspace root."
+            )
+        p = Path(stripped)
+        if p.is_absolute() or p.anchor:
+            raise _ToolExecutionError(
+                f"Path traversal rejected: absolute or rooted target '{raw_target}' is forbidden."
+            )
+        norm = stripped.replace("\\", "/")
+        segments = [seg for seg in norm.split("/") if seg]
+        if not segments or ".." in segments:
+            raise _ToolExecutionError(
+                f"Path traversal rejected: '{raw_target}' contains parent '..' traversal."
+            )
+        # Also verify resolving relative to self.root stays inside self.root (blocks escaping symlinks)
+        resolved = (self.root / "/".join(segments)).resolve()
+        if not resolved.is_relative_to(self.root):
+            raise _ToolExecutionError(
+                f"Path traversal rejected: '{raw_target}' resolves outside workspace root."
+            )
+        return "/".join(segments)
+
     def _normalize_scanned_rel_paths(self, files: Sequence[ScannedFile]) -> list[ScannedFile]:
         """Re-anchor scanned files' rel_path relative to self.root for consistent reporting."""
         normalized: list[ScannedFile] = []
@@ -590,7 +906,7 @@ class CtxpackMcpServer:
                 )
 
     # ------------------------------------------------------------------
-    # Tool implementations
+    # Tool implementations (8 strict-schema tools)
     # ------------------------------------------------------------------
 
     def _tool_tree(self, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -622,7 +938,7 @@ class CtxpackMcpServer:
             profile,
             top=top,
         )
-        return _make_tool_result(json.dumps(payload, indent=2), is_error=False)
+        return self._make_bounded_tool_result(json.dumps(payload, indent=2), is_error=False)
 
     def _tool_bundle(self, arguments: dict[str, Any]) -> dict[str, Any]:
         self._check_allowed_arguments("ctxpack_bundle", arguments)
@@ -633,10 +949,7 @@ class CtxpackMcpServer:
         if not target.exists():
             raise _ToolExecutionError(f"Workspace path does not exist: '{raw_subpath}'.")
 
-        budget_raw = arguments.get("budget")
-        budget: int | None = None
-        if budget_raw is not None:
-            budget = _validate_strict_int(budget_raw, "budget", minimum=1)
+        budget = self._validate_budget_arg(arguments.get("budget"))
 
         auto_skeleton_raw = arguments.get("auto_skeleton", False)
         auto_skeleton = (
@@ -655,15 +968,7 @@ class CtxpackMcpServer:
                 "Arguments 'skeleton' and 'auto_skeleton' cannot both be true."
             )
 
-        fmt_raw = arguments.get("output_format", "markdown")
-        if fmt_raw is None:
-            fmt_raw = "markdown"
-        if not isinstance(fmt_raw, str) or fmt_raw not in _VALID_BUNDLE_FORMATS:
-            raise _ToolExecutionError(
-                "Argument 'output_format' must be one of 'markdown', 'xml', or 'json'."
-            )
-        output_format: BundleFormat = fmt_raw  # type: ignore[assignment]
-
+        output_format = _validate_output_format(arguments.get("output_format"))
         include = _validate_string_list(arguments.get("include"), "include")
         exclude = _validate_string_list(arguments.get("exclude"), "exclude")
 
@@ -676,7 +981,7 @@ class CtxpackMcpServer:
             scan_options=ScanOptions(include_globs=include, exclude_globs=exclude),
         )
         result = pack_repository(target, pack_opts)
-        return _make_tool_result(result.rendered, is_error=False)
+        return self._make_bounded_tool_result(result.rendered, is_error=False)
 
     def _tool_skeleton(self, arguments: dict[str, Any]) -> dict[str, Any]:
         self._check_allowed_arguments("ctxpack_skeleton", arguments)
@@ -726,7 +1031,10 @@ class CtxpackMcpServer:
             f"- Total tokens: {total_orig} -> {total_skel} "
             f"(saved {total_saved}, -{overall_pct}%)\n"
         )
-        return _make_tool_result(header + "\n" + "\n\n".join(sections) + "\n", is_error=False)
+        return self._make_bounded_tool_result(
+            header + "\n" + "\n\n".join(sections) + "\n",
+            is_error=False,
+        )
 
     def _tool_search(self, arguments: dict[str, Any]) -> dict[str, Any]:
         self._check_allowed_arguments("ctxpack_search", arguments)
@@ -822,7 +1130,7 @@ class CtxpackMcpServer:
             "redactions_applied": total_redactions > 0,
             "matches": matches_out,
         }
-        return _make_tool_result(json.dumps(payload, indent=2), is_error=False)
+        return self._make_bounded_tool_result(json.dumps(payload, indent=2), is_error=False)
 
     def _tool_audit_secrets(self, arguments: dict[str, Any]) -> dict[str, Any]:
         self._check_allowed_arguments("ctxpack_audit_secrets", arguments)
@@ -866,7 +1174,119 @@ class CtxpackMcpServer:
                 for item in findings
             ],
         }
-        return _make_tool_result(json.dumps(payload, indent=2), is_error=False)
+        return self._make_bounded_tool_result(json.dumps(payload, indent=2), is_error=False)
+
+    def _tool_slice(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        self._check_allowed_arguments("ctxpack_slice", arguments)
+        raw_targets = _validate_string_list(arguments.get("targets"), "targets")
+        if not raw_targets:
+            raise _ToolExecutionError("Argument 'targets' must contain at least one target path.")
+
+        norm_targets = [self._validate_sandboxed_slice_target(item) for item in raw_targets]
+
+        hops_raw = arguments.get("hops", 2)
+        hops = 2 if hops_raw is None else _validate_strict_int(hops_raw, "hops", minimum=0, maximum=10)
+
+        dir_raw = arguments.get("direction", "both")
+        if dir_raw is None:
+            dir_raw = "both"
+        if not isinstance(dir_raw, str) or dir_raw not in _VALID_SLICE_DIRECTIONS:
+            raise _ToolExecutionError(
+                "Argument 'direction' must be one of 'both', 'deps', or 'dependents'."
+            )
+        direction: SliceDirection = dir_raw  # type: ignore[assignment]
+
+        budget = self._validate_budget_arg(arguments.get("budget"))
+        output_format = _validate_output_format(arguments.get("output_format"))
+
+        files = scan_repository(self.root)
+        graph = build_dependency_graph(files)
+        sliced = slice_around(graph, norm_targets, hops=hops, direction=direction)
+        if not sliced:
+            joined = ", ".join(norm_targets)
+            raise _ToolExecutionError(f"No workspace files matched slice target(s): {joined}.")
+
+        pack_opts = PackOptions(
+            budget=budget,
+            auto_skeleton=budget is not None,
+            output_format=output_format,
+            redact=True,
+            smart_rank=True,
+            focus_targets=tuple(norm_targets),
+            focus_hops=hops,
+            focus_direction=direction,
+            restrict_to_focus=True,
+        )
+        result = pack_files(
+            files,
+            root_name=self.root.name or str(self.root),
+            options=pack_opts,
+        )
+        return self._make_bounded_tool_result(result.rendered, is_error=False)
+
+    def _tool_trace(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        self._check_allowed_arguments("ctxpack_trace", arguments)
+        trace_text = arguments.get("trace_text")
+        if not isinstance(trace_text, str) or not trace_text.strip():
+            raise _ToolExecutionError("Argument 'trace_text' must be a non-empty string.")
+
+        budget = self._validate_budget_arg(arguments.get("budget"))
+        ctx_raw = arguments.get("context_lines", 8)
+        context_lines = (
+            8
+            if ctx_raw is None
+            else _validate_strict_int(ctx_raw, "context_lines", minimum=0, maximum=30)
+        )
+        output_format = _validate_output_format(arguments.get("output_format"))
+
+        result = pack_trace_from_repo(
+            trace_text,
+            self.root,
+            budget=budget,
+            context_lines=context_lines,
+            include_skeleton=True,
+            redact=True,
+            output_format=output_format,
+        )
+        return self._make_bounded_tool_result(result.rendered, is_error=False)
+
+    def _tool_diff(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        self._check_allowed_arguments("ctxpack_diff", arguments)
+
+        rev_raw = arguments.get("rev")
+        rev: str | None = None
+        if rev_raw is not None:
+            if not isinstance(rev_raw, str):
+                raise _ToolExecutionError("Argument 'rev' must be a string.")
+            stripped_rev = rev_raw.strip()
+            if "\x00" in stripped_rev or stripped_rev.startswith("-"):
+                raise _ToolExecutionError(f"Invalid git revision specifier: '{rev_raw}'.")
+            rev = stripped_rev or None
+
+        staged_raw = arguments.get("staged", False)
+        staged = False if staged_raw is None else _validate_strict_bool(staged_raw, "staged")
+
+        diff_text_raw = arguments.get("diff_text")
+        diff_text: str | None = None
+        if diff_text_raw is not None:
+            if not isinstance(diff_text_raw, str):
+                raise _ToolExecutionError("Argument 'diff_text' must be a string.")
+            diff_text = diff_text_raw
+
+        budget = self._validate_budget_arg(arguments.get("budget"))
+        output_format = _validate_output_format(arguments.get("output_format"))
+
+        result = build_diff_bundle(
+            self.root,
+            diff_text=diff_text,
+            rev=rev,
+            staged=staged,
+            budget=budget,
+            include_skeleton=True,
+            redact=True,
+            output_format=output_format,
+        )
+        return self._make_bounded_tool_result(result.rendered, is_error=False)
 
     # ------------------------------------------------------------------
     # JSON-RPC method handlers
@@ -925,10 +1345,16 @@ class CtxpackMcpServer:
                 return self._tool_search(arguments)
             if tool_name == "ctxpack_audit_secrets":
                 return self._tool_audit_secrets(arguments)
+            if tool_name == "ctxpack_slice":
+                return self._tool_slice(arguments)
+            if tool_name == "ctxpack_trace":
+                return self._tool_trace(arguments)
+            if tool_name == "ctxpack_diff":
+                return self._tool_diff(arguments)
         except _ToolExecutionError as exc:
-            return _make_tool_result(f"Error: {exc}", is_error=True)
+            return self._make_bounded_tool_result(f"Error: {exc}", is_error=True)
         except (OSError, ValueError) as exc:
-            return _make_tool_result(f"Error: {exc}", is_error=True)
+            return self._make_bounded_tool_result(f"Error: {exc}", is_error=True)
 
         raise _JsonRpcError(INVALID_PARAMS, f"Unknown tool: '{tool_name}'.")
 
@@ -1021,8 +1447,8 @@ class CtxpackMcpServer:
                 f"(focus area: `{focus_area}`, target context budget: `{token_budget}` tokens).\n\n"
                 "Recommended workflow using ctxpack MCP tools:\n"
                 "1. Call `ctxpack_tree` to inspect directory/language token distribution and heavy modules.\n"
-                f"2. Call `ctxpack_bundle` with `budget={token_budget}` and `auto_skeleton=true` "
-                "to assemble high-priority entrypoints in full fidelity alongside structural skeletons.\n"
+                "2. Call `ctxpack_slice` around key entrypoints or `ctxpack_bundle` with "
+                f"`budget={token_budget}` and `auto_skeleton=true` to pack high-signal architecture.\n"
                 "3. Call `ctxpack_audit_secrets` to verify zero hardcoded credentials exist.\n"
                 "4. Summarize module boundaries, coupling hotspots, data flow, and concrete refactoring risks."
             )
@@ -1054,12 +1480,9 @@ class CtxpackMcpServer:
                 f"- Symptom: {symptom}\n"
                 f"- Suspect scope: `{suspect_path}`\n\n"
                 "Recommended root-cause workflow using ctxpack MCP tools:\n"
-                "1. Call `ctxpack_search` to locate symbols, error messages, and call sites "
-                "with secret-redacted surrounding context lines.\n"
-                "2. Call `ctxpack_skeleton` on adjacent modules to understand public interfaces "
-                "without burning context window budget.\n"
-                f"3. Call `ctxpack_bundle` on `{suspect_path}` with `auto_skeleton=true` to inspect "
-                "full implementation details around the fault.\n"
+                "1. If a traceback or compiler log is available, call `ctxpack_trace` to pack root-cause frames.\n"
+                "2. Call `ctxpack_search` and `ctxpack_slice` to inspect call sites and N-hop blast radius.\n"
+                "3. Call `ctxpack_diff` to inspect recent changes if the regression followed an edit.\n"
                 "4. Provide the exact root cause, minimal fix, and regression test cases."
             )
             return {
@@ -1169,14 +1592,28 @@ class CtxpackMcpServer:
         """Process a parsed or serialized JSON-RPC 2.0 request/notification/batch."""
         parsed: Any = message
         if isinstance(message, (bytes, bytearray)):
+            raw_bytes = bytes(message)
+            if len(raw_bytes) > self.limits.max_frame_bytes:
+                return _make_error_response(
+                    None,
+                    INVALID_REQUEST,
+                    (
+                        f"Invalid Request: frame size {len(raw_bytes)} bytes exceeds "
+                        f"max_frame_bytes ({self.limits.max_frame_bytes})."
+                    ),
+                )
             try:
-                text = bytes(message).decode("utf-8-sig")
+                text = raw_bytes.decode("utf-8-sig")
             except UnicodeDecodeError as exc:
                 return _make_error_response(
                     None,
                     PARSE_ERROR,
                     f"Parse error: invalid UTF-8 payload ({exc}).",
                 )
+            try:
+                _check_raw_json_depth(text, self.limits.max_json_depth)
+            except _JsonRpcError as exc:
+                return _make_error_response(None, exc.code, exc.message)
             try:
                 parsed = json.loads(text)
             except json.JSONDecodeError as exc:
@@ -1186,7 +1623,21 @@ class CtxpackMcpServer:
                     f"Parse error: malformed JSON ({exc.msg}).",
                 )
         elif isinstance(message, str):
+            encoded_len = len(message.encode("utf-8", errors="replace"))
+            if encoded_len > self.limits.max_frame_bytes:
+                return _make_error_response(
+                    None,
+                    INVALID_REQUEST,
+                    (
+                        f"Invalid Request: frame size {encoded_len} bytes exceeds "
+                        f"max_frame_bytes ({self.limits.max_frame_bytes})."
+                    ),
+                )
             cleaned = message.lstrip("\ufeff")
+            try:
+                _check_raw_json_depth(cleaned, self.limits.max_json_depth)
+            except _JsonRpcError as exc:
+                return _make_error_response(None, exc.code, exc.message)
             try:
                 parsed = json.loads(cleaned)
             except json.JSONDecodeError as exc:
@@ -1195,6 +1646,11 @@ class CtxpackMcpServer:
                     PARSE_ERROR,
                     f"Parse error: malformed JSON ({exc.msg}).",
                 )
+        else:
+            try:
+                _check_parsed_json_depth(parsed, self.limits.max_json_depth)
+            except _JsonRpcError as exc:
+                return _make_error_response(None, exc.code, exc.message)
 
         if isinstance(parsed, list):
             if not parsed:
@@ -1226,37 +1682,101 @@ def _read_exact(stream: BinaryIO, length: int) -> bytes:
     return b"".join(chunks)
 
 
-def _read_framed_message(stdin: BinaryIO) -> _FramedInput | None:
-    """Auto-detect and read one newline-delimited or Content-Length framed message."""
+def _drain_remainder_of_line(stream: BinaryIO) -> None:
+    """Drain remaining bytes up to and including the next newline in fixed chunks."""
     while True:
-        first_line = stdin.readline()
+        chunk = stream.readline(_DRAIN_CHUNK_BYTES)
+        if not chunk or chunk.endswith(b"\n"):
+            break
+
+
+def _read_framed_message(
+    stdin: BinaryIO,
+    *,
+    max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,
+) -> _FramedInput | None:
+    """Auto-detect and read one bounded newline-delimited or Content-Length framed message."""
+    read_cap = max_frame_bytes + 4
+    while True:
+        first_line = stdin.readline(read_cap)
         if not first_line:
             return None
+
+        if len(first_line) > max_frame_bytes and not _HEADER_START_RE.match(
+            first_line.lstrip(b"\xef\xbb\xbf").lstrip()
+        ):
+            if not first_line.endswith(b"\n"):
+                _drain_remainder_of_line(stdin)
+            return _FramedInput(
+                raw_bytes=b"",
+                framing="line",
+                protocol_error=(
+                    f"Invalid Request: JSON-RPC line exceeds max_frame_bytes "
+                    f"({max_frame_bytes})."
+                ),
+                error_code=INVALID_REQUEST,
+            )
+
         stripped_leading = first_line.lstrip(b"\xef\xbb\xbf").strip()
         if stripped_leading:
+            if len(stripped_leading) > max_frame_bytes and not _HEADER_START_RE.match(
+                stripped_leading
+            ):
+                return _FramedInput(
+                    raw_bytes=b"",
+                    framing="line",
+                    protocol_error=(
+                        f"Invalid Request: JSON-RPC line exceeds max_frame_bytes "
+                        f"({max_frame_bytes})."
+                    ),
+                    error_code=INVALID_REQUEST,
+                )
             break
 
     if _HEADER_START_RE.match(stripped_leading):
         headers: dict[str, str] = {}
         cur_line = stripped_leading
+        header_count = 0
+
         while True:
+            header_count += 1
+            if header_count > _MAX_HEADER_COUNT:
+                return _FramedInput(
+                    raw_bytes=b"",
+                    framing="content-length",
+                    protocol_error="Invalid Request: too many header lines in frame.",
+                    error_code=INVALID_REQUEST,
+                )
+
             colon_idx = cur_line.find(b":")
             if colon_idx == -1:
                 return _FramedInput(
                     raw_bytes=b"",
                     framing="content-length",
                     protocol_error="Parse error: malformed header line in Content-Length frame.",
+                    error_code=PARSE_ERROR,
                 )
             key = cur_line[:colon_idx].decode("ascii", errors="replace").strip().lower()
             val = cur_line[colon_idx + 1 :].decode("ascii", errors="replace").strip()
             headers[key] = val
 
-            next_header_line = stdin.readline()
+            next_header_line = stdin.readline(_MAX_HEADER_LINE_BYTES + 2)
             if not next_header_line:
                 return _FramedInput(
                     raw_bytes=b"",
                     framing="content-length",
                     protocol_error="Parse error: unexpected EOF inside Content-Length headers.",
+                    error_code=PARSE_ERROR,
+                )
+            if len(next_header_line) > _MAX_HEADER_LINE_BYTES and not next_header_line.endswith(
+                b"\n"
+            ):
+                _drain_remainder_of_line(stdin)
+                return _FramedInput(
+                    raw_bytes=b"",
+                    framing="content-length",
+                    protocol_error="Invalid Request: oversized header line in frame.",
+                    error_code=INVALID_REQUEST,
                 )
             if next_header_line in (b"\r\n", b"\n") or not next_header_line.strip():
                 break
@@ -1268,6 +1788,7 @@ def _read_framed_message(stdin: BinaryIO) -> _FramedInput | None:
                 raw_bytes=b"",
                 framing="content-length",
                 protocol_error="Parse error: missing Content-Length header.",
+                error_code=PARSE_ERROR,
             )
         try:
             content_length = int(raw_len)
@@ -1276,12 +1797,40 @@ def _read_framed_message(stdin: BinaryIO) -> _FramedInput | None:
                 raw_bytes=b"",
                 framing="content-length",
                 protocol_error=f"Parse error: invalid Content-Length '{raw_len}'.",
+                error_code=PARSE_ERROR,
             )
-        if content_length < 0 or content_length > _MAX_MESSAGE_BYTES:
+
+        if content_length < 0:
             return _FramedInput(
                 raw_bytes=b"",
                 framing="content-length",
-                protocol_error=f"Parse error: out-of-bounds Content-Length {content_length}.",
+                protocol_error=(
+                    f"Invalid Request: negative Content-Length ({content_length})."
+                ),
+                error_code=INVALID_REQUEST,
+            )
+
+        if content_length > max_frame_bytes:
+            # Never allocate content_length bytes; on seekable in-memory streams, skip exact body if present.
+            try:
+                if stdin.seekable():
+                    cur_pos = stdin.tell()
+                    end_pos = stdin.seek(0, io.SEEK_END)
+                    if end_pos - cur_pos >= content_length:
+                        stdin.seek(cur_pos + content_length)
+                    else:
+                        stdin.seek(cur_pos)
+            except (OSError, ValueError):
+                pass
+
+            return _FramedInput(
+                raw_bytes=b"",
+                framing="content-length",
+                protocol_error=(
+                    f"Invalid Request: Content-Length {content_length} exceeds "
+                    f"max_frame_bytes ({max_frame_bytes})."
+                ),
+                error_code=INVALID_REQUEST,
             )
 
         body = _read_exact(stdin, content_length)
@@ -1293,6 +1842,7 @@ def _read_framed_message(stdin: BinaryIO) -> _FramedInput | None:
                     f"Parse error: truncated Content-Length body "
                     f"(expected {content_length} bytes, got {len(body)})."
                 ),
+                error_code=PARSE_ERROR,
             )
         return _FramedInput(raw_bytes=body, framing="content-length")
 
@@ -1319,21 +1869,26 @@ def serve_stdio(
     *,
     stdin: BinaryIO | None = None,
     stdout: BinaryIO | None = None,
+    limits: McpJsonLimits | None = None,
     verbose: bool = False,
 ) -> int:
     """Run blocking MCP JSON-RPC 2.0 stdio transport loop, returning 0 on clean EOF."""
     in_stream: BinaryIO = stdin if stdin is not None else sys.stdin.buffer
     out_stream: BinaryIO = stdout if stdout is not None else sys.stdout.buffer
-    server = CtxpackMcpServer(root=root, verbose=verbose)
+    effective_limits = limits if limits is not None else McpJsonLimits()
+    server = CtxpackMcpServer(root=root, limits=effective_limits, verbose=verbose)
 
     try:
         while True:
-            frame = _read_framed_message(in_stream)
+            frame = _read_framed_message(
+                in_stream,
+                max_frame_bytes=effective_limits.max_frame_bytes,
+            )
             if frame is None:
                 break
 
             if frame.protocol_error is not None:
-                err_resp = _make_error_response(None, PARSE_ERROR, frame.protocol_error)
+                err_resp = _make_error_response(None, frame.error_code, frame.protocol_error)
                 _write_framed_message(out_stream, err_resp, frame.framing)
                 continue
 
