@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Python ${{ matrix.python-version }} (ubuntu-latest)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package
+        run: |
+          python -m pip install --upgrade pip setuptools
+          python -m pip install -e .
+
+      - name: Run unit test suite
+        run: PYTHONPATH=src python -m unittest discover -s tests -v
+
+      - name: Run CLI smoke tests
+        run: |
+          ctxpack --version
+          ctxpack tree . --top 10
+          ctxpack tree . --json > /tmp/ctxpack-tree.json
+          ctxpack bundle . --budget 4000 --auto-skeleton -o /tmp/ctxpack-bundle.md
+          ctxpack bundle . --budget 4000 --auto-skeleton --format xml -o /tmp/ctxpack-bundle.xml
+          ctxpack audit-secrets .
