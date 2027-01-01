@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=65.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ctxpack"
+version = "0.1.0"
+description = "Zero-dependency codebase context packer with AST signature skeletonization, token-budget fitting, and automatic secret redaction"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [
+    { name = "RoyceKB0", email = "370801620+RoyceKB0@users.noreply.github.com" },
+]
+keywords = [
+    "llm",
+    "context-engineering",
+    "tokenizer",
+    "ast",
+    "secret-scanning",
+    "code-analysis",
+    "cli",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Code Generators",
+    "Topic :: Security",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/RoyceKB0/ctxpack"
+Repository = "https://github.com/RoyceKB0/ctxpack"
+Issues = "https://github.com/RoyceKB0/ctxpack/issues"
+
+[project.scripts]
+ctxpack = "ctxpack.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+ctxpack = ["py.typed"]
