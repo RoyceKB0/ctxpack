@@ -1,0 +1,652 @@
+"""Token-budget repository context packer with adaptive auto-skeleton degradation."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal, Sequence
+from xml.sax.saxutils import escape as xml_escape, quoteattr as xml_quoteattr
+
+from ctxpack.redactor import redact_secrets
+from ctxpack.scanner import ScanOptions, ScannedFile, scan_repository
+from ctxpack.skeleton import skeletonize, supports_skeleton
+from ctxpack.tokenizer import estimate_file_tokens, estimate_tokens
+
+BundleFormat = Literal["markdown", "xml", "json"]
+EntryMode = Literal["full", "skeleton"]
+
+_DOC_PRIORITY_NAMES: frozenset[str] = frozenset(
+    {"readme.md", "readme.rst", "readme.txt", "readme", "architecture.md"}
+)
+
+_MANIFEST_NAMES: frozenset[str] = frozenset(
+    {
+        "pyproject.toml",
+        "package.json",
+        "cargo.toml",
+        "go.mod",
+        "setup.cfg",
+        "composer.json",
+    }
+)
+
+_ENTRYPOINT_NAMES: frozenset[str] = frozenset(
+    {
+        "__main__.py",
+        "__init__.py",
+        "cli.py",
+        "main.py",
+        "app.py",
+        "server.py",
+        "api.py",
+        "index.ts",
+        "index.tsx",
+        "index.js",
+        "main.ts",
+        "main.js",
+        "server.ts",
+        "app.ts",
+        "main.go",
+        "main.rs",
+        "lib.rs",
+        "mod.rs",
+        "program.cs",
+        "startup.cs",
+    }
+)
+
+_CORE_TOP_DIRS: frozenset[str] = frozenset(
+    {"src", "lib", "pkg", "cmd", "internal", "core", "app", "bin", "include"}
+)
+
+_LOW_PRIORITY_TOP_DIRS: frozenset[str] = frozenset(
+    {"tests", "test", "__tests__", "spec", "specs", "examples", "benchmarks", "bench", "docs"}
+)
+
+_FENCE_TAG_BY_LANGUAGE: dict[str, str] = {
+    "Python": "python",
+    "TypeScript": "typescript",
+    "JavaScript": "javascript",
+    "C#": "csharp",
+    "Go": "go",
+    "Rust": "rust",
+    "Java": "java",
+    "Kotlin": "kotlin",
+    "Swift": "swift",
+    "C": "c",
+    "C++": "cpp",
+    "Ruby": "ruby",
+    "PHP": "php",
+    "Lua": "lua",
+    "Shell": "bash",
+    "PowerShell": "powershell",
+    "SQL": "sql",
+    "Markdown": "markdown",
+    "reStructuredText": "rst",
+    "JSON": "json",
+    "YAML": "yaml",
+    "TOML": "toml",
+    "INI": "ini",
+    "XML": "xml",
+    "HTML": "html",
+    "CSS": "css",
+    "DotEnv": "dotenv",
+    "Dockerfile": "dockerfile",
+    "Makefile": "makefile",
+    "Protobuf": "protobuf",
+    "GraphQL": "graphql",
+    "GitIgnore": "gitignore",
+    "Text": "text",
+}
+
+_ILLEGAL_XML_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_BACKTICK_RUN_RE = re.compile(r"`+")
+
+
+@dataclass(slots=True)
+class PackOptions:
+    """Configuration options for bundling a repository into an LLM context payload."""
+
+    budget: int | None = None
+    skeleton: bool = False
+    auto_skeleton: bool = False
+    output_format: BundleFormat = "markdown"
+    redact: bool = True
+    scan_options: ScanOptions = field(default_factory=ScanOptions)
+
+
+@dataclass(slots=True)
+class PackedEntry:
+    """A single file entry included in a packed repository bundle."""
+
+    rel_path: str
+    language: str
+    mode: EntryMode
+    content: str
+    tokens: int
+    original_tokens: int
+    priority: float
+    redaction_count: int
+
+
+@dataclass(slots=True)
+class PackResult:
+    """Complete packed context bundle together with budget and redaction telemetry."""
+
+    root_name: str
+    entries: list[PackedEntry]
+    omitted_files: list[str]
+    total_tokens: int
+    content_tokens: int
+    original_repo_tokens: int
+    budget: int | None
+    redaction_count: int
+    redactions_by_kind: dict[str, int]
+    output_format: BundleFormat
+    rendered: str
+
+    @property
+    def full_count(self) -> int:
+        """Count of files included in full fidelity."""
+        return sum(1 for e in self.entries if e.mode == "full")
+
+    @property
+    def skeleton_count(self) -> int:
+        """Count of files degraded to structural skeletons."""
+        return sum(1 for e in self.entries if e.mode == "skeleton")
+
+
+@dataclass(slots=True)
+class _PreparedCandidate:
+    rel_path: str
+    language: str
+    priority: float
+    full_content: str
+    full_tokens: int
+    skel_content: str
+    skel_tokens: int
+    can_skeletonize: bool
+    redaction_count: int
+
+
+def compute_file_priority(
+    file: ScannedFile,
+    *,
+    min_mtime: float = 0.0,
+    max_mtime: float = 0.0,
+) -> float:
+    """Score file importance for budget allocation (higher = prioritize full fidelity)."""
+    parts = file.rel_path.split("/")
+    basename_lower = parts[-1].lower()
+    top_dir_lower = parts[0].lower() if len(parts) > 1 else ""
+    is_test_file = (
+        top_dir_lower in _LOW_PRIORITY_TOP_DIRS
+        or basename_lower.startswith("test_")
+        or basename_lower.endswith(("_test.py", "_test.go", ".test.ts", ".test.js", ".spec.ts", ".spec.js"))
+    )
+
+    score = 30.0
+
+    if basename_lower in _DOC_PRIORITY_NAMES and len(parts) <= 2:
+        score = 115.0
+    elif basename_lower in _MANIFEST_NAMES and len(parts) == 1:
+        score = 100.0
+    elif basename_lower in _ENTRYPOINT_NAMES and not is_test_file:
+        score = 90.0 if basename_lower != "__init__.py" else 78.0
+    elif top_dir_lower in _CORE_TOP_DIRS and not is_test_file:
+        score = 62.0
+    elif basename_lower in ("license", "license.md", "license.txt", ".gitignore", ".dockerignore"):
+        score = 8.0
+    elif is_test_file:
+        score = 18.0
+    elif top_dir_lower.startswith("."):
+        score = 22.0
+
+    # Recency boost (up to +25 points for the most recently modified files)
+    if max_mtime > min_mtime:
+        norm_recency = (file.mtime - min_mtime) / (max_mtime - min_mtime)
+        score += max(0.0, min(1.0, norm_recency)) * 25.0
+
+    # Slight preference for shallower hierarchy depth
+    depth_penalty = max(0, len(parts) - 1) * 1.5
+    return round(score - depth_penalty, 3)
+
+
+def _fence_for_content(content: str) -> str:
+    max_ticks = 2
+    for match in _BACKTICK_RUN_RE.finditer(content):
+        run_len = len(match.group(0))
+        if run_len > max_ticks:
+            max_ticks = run_len
+    return "`" * max(3, max_ticks + 1)
+
+
+def _render_markdown_bundle(
+    root_name: str,
+    entries: Sequence[PackedEntry],
+    omitted_files: Sequence[str],
+    budget: int | None,
+    redaction_count: int,
+) -> str:
+    content_toks = sum(e.tokens for e in entries)
+    full_cnt = sum(1 for e in entries if e.mode == "full")
+    skel_cnt = sum(1 for e in entries if e.mode == "skeleton")
+    budget_label = f" / {budget} budget" if budget is not None else ""
+
+    lines: list[str] = [
+        f"# Context Bundle: {root_name}",
+        "",
+        (
+            f"- Files included: {len(entries)} ({full_cnt} full, {skel_cnt} skeleton)"
+            f" | Omitted: {len(omitted_files)}"
+            f" | Content tokens: ~{content_toks}{budget_label}"
+            f" | Redactions: {redaction_count}"
+        ),
+    ]
+
+    if entries or omitted_files:
+        lines.append("")
+        lines.append("## File Index")
+        for e in entries:
+            lines.append(f"- `{e.rel_path}` [{e.mode}] (~{e.tokens} tokens)")
+        max_omitted_shown = 10
+        for omitted in omitted_files[:max_omitted_shown]:
+            lines.append(f"- `{omitted}` [omitted]")
+        if len(omitted_files) > max_omitted_shown:
+            extra = len(omitted_files) - max_omitted_shown
+            lines.append(f"- ... (+{extra} more omitted)")
+
+    for e in entries:
+        lines.append("")
+        lines.append(f"## {e.rel_path} [{e.mode}]")
+        tag = _FENCE_TAG_BY_LANGUAGE.get(e.language, "text")
+        fence = _fence_for_content(e.content)
+        body = e.content.rstrip("\n")
+        lines.append(f"{fence}{tag}")
+        if body:
+            lines.append(body)
+        lines.append(fence)
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _clean_xml_text(text: str) -> str:
+    return _ILLEGAL_XML_CHARS_RE.sub("", text)
+
+
+def _render_xml_bundle(
+    root_name: str,
+    entries: Sequence[PackedEntry],
+    omitted_files: Sequence[str],
+    budget: int | None,
+    redaction_count: int,
+) -> str:
+    content_toks = sum(e.tokens for e in entries)
+    full_cnt = sum(1 for e in entries if e.mode == "full")
+    skel_cnt = sum(1 for e in entries if e.mode == "skeleton")
+    budget_attr = f' budget="{budget}"' if budget is not None else ""
+
+    lines: list[str] = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        (
+            f"<repository_context"
+            f" name={xml_quoteattr(_clean_xml_text(root_name))}"
+            f' files_included="{len(entries)}"'
+            f' full_files="{full_cnt}"'
+            f' skeleton_files="{skel_cnt}"'
+            f' files_omitted="{len(omitted_files)}"'
+            f' content_tokens="{content_toks}"'
+            f"{budget_attr}"
+            f' redactions="{redaction_count}">'
+        ),
+        "  <index>",
+    ]
+
+    for e in entries:
+        lines.append(
+            f"    <entry path={xml_quoteattr(e.rel_path)}"
+            f" language={xml_quoteattr(e.language)}"
+            f' mode="{e.mode}"'
+            f' tokens="{e.tokens}" />'
+        )
+    for omitted in omitted_files[:15]:
+        lines.append(f'    <entry path={xml_quoteattr(omitted)} mode="omitted" />')
+    lines.append("  </index>")
+    lines.append("  <files>")
+
+    for e in entries:
+        escaped_body = xml_escape(_clean_xml_text(e.content))
+        lines.append(
+            f"    <file path={xml_quoteattr(e.rel_path)}"
+            f" language={xml_quoteattr(e.language)}"
+            f' mode="{e.mode}"'
+            f' tokens="{e.tokens}">{escaped_body}</file>'
+        )
+
+    lines.append("  </files>")
+    lines.append("</repository_context>\n")
+    return "\n".join(lines)
+
+
+def _render_json_bundle(
+    root_name: str,
+    entries: Sequence[PackedEntry],
+    omitted_files: Sequence[str],
+    budget: int | None,
+    redaction_count: int,
+    redactions_by_kind: dict[str, int],
+) -> str:
+    payload = {
+        "repository": root_name,
+        "metadata": {
+            "files_included": len(entries),
+            "full_files": sum(1 for e in entries if e.mode == "full"),
+            "skeleton_files": sum(1 for e in entries if e.mode == "skeleton"),
+            "files_omitted": len(omitted_files),
+            "content_tokens": sum(e.tokens for e in entries),
+            "budget": budget,
+            "redactions": redaction_count,
+            "redactions_by_kind": redactions_by_kind,
+        },
+        "files": [
+            {
+                "path": e.rel_path,
+                "language": e.language,
+                "mode": e.mode,
+                "tokens": e.tokens,
+                "original_tokens": e.original_tokens,
+                "priority": e.priority,
+                "redactions": e.redaction_count,
+                "content": e.content,
+            }
+            for e in entries
+        ],
+        "omitted_files": list(omitted_files),
+    }
+    return json.dumps(payload, indent=2) + "\n"
+
+
+def format_bundle(
+    root_name: str,
+    entries: Sequence[PackedEntry],
+    omitted_files: Sequence[str],
+    *,
+    output_format: BundleFormat = "markdown",
+    budget: int | None = None,
+    redaction_count: int = 0,
+    redactions_by_kind: dict[str, int] | None = None,
+) -> str:
+    """Render packed entries into markdown, xml, or json bundle text."""
+    if output_format == "markdown":
+        return _render_markdown_bundle(root_name, entries, omitted_files, budget, redaction_count)
+    if output_format == "xml":
+        return _render_xml_bundle(root_name, entries, omitted_files, budget, redaction_count)
+    if output_format == "json":
+        return _render_json_bundle(
+            root_name,
+            entries,
+            omitted_files,
+            budget,
+            redaction_count,
+            redactions_by_kind or {},
+        )
+    raise ValueError(f"Unsupported bundle format: {output_format}")
+
+
+def _wrapper_overhead_per_file(output_format: BundleFormat) -> int:
+    if output_format == "json":
+        return 30
+    if output_format == "xml":
+        return 18
+    return 12
+
+
+def _base_header_overhead(output_format: BundleFormat, total_files: int) -> int:
+    base = 40 if output_format != "json" else 65
+    return base + min(total_files, 15) * 6
+
+
+def _make_entry(cand: _PreparedCandidate, mode: EntryMode) -> PackedEntry:
+    if mode == "skeleton" and cand.can_skeletonize:
+        return PackedEntry(
+            rel_path=cand.rel_path,
+            language=cand.language,
+            mode="skeleton",
+            content=cand.skel_content,
+            tokens=cand.skel_tokens,
+            original_tokens=cand.full_tokens,
+            priority=cand.priority,
+            redaction_count=cand.redaction_count,
+        )
+    return PackedEntry(
+        rel_path=cand.rel_path,
+        language=cand.language,
+        mode="full",
+        content=cand.full_content,
+        tokens=cand.full_tokens,
+        original_tokens=cand.full_tokens,
+        priority=cand.priority,
+        redaction_count=cand.redaction_count,
+    )
+
+
+def pack_files(
+    files: Sequence[ScannedFile],
+    *,
+    root_name: str = "repository",
+    options: PackOptions | None = None,
+) -> PackResult:
+    """Pack an already-scanned sequence of files according to PackOptions."""
+    opts = options or PackOptions()
+    if opts.budget is not None and opts.budget <= 0:
+        raise ValueError("Token budget must be a positive integer")
+    if opts.skeleton and opts.auto_skeleton:
+        raise ValueError("Cannot enable both skeleton and auto_skeleton simultaneously")
+
+    mtimes = [f.mtime for f in files]
+    min_mt = min(mtimes) if mtimes else 0.0
+    max_mt = max(mtimes) if mtimes else 0.0
+
+    total_redactions = 0
+    redactions_by_kind: dict[str, int] = {}
+    original_repo_tokens = 0
+    candidates: list[_PreparedCandidate] = []
+
+    for f in files:
+        if opts.redact:
+            red = redact_secrets(f.content, file_path=f.rel_path)
+            clean_text = red.text
+            file_redactions = red.total_count
+            total_redactions += file_redactions
+            for kind, cnt in red.counts_by_kind.items():
+                redactions_by_kind[kind] = redactions_by_kind.get(kind, 0) + cnt
+        else:
+            clean_text = f.content
+            file_redactions = 0
+
+        full_tok = estimate_file_tokens(f.rel_path, clean_text, f.language)
+        original_repo_tokens += full_tok
+
+        need_skel = opts.skeleton or opts.auto_skeleton
+        can_skel = False
+        skel_text = clean_text
+        skel_tok = full_tok
+
+        if need_skel and supports_skeleton(f.language):
+            sk = skeletonize(clean_text, file_path=f.rel_path, language=f.language)
+            if sk.supported and sk.skeleton_tokens < full_tok:
+                can_skel = True
+                skel_text = sk.content
+                skel_tok = sk.skeleton_tokens
+
+        prio = compute_file_priority(f, min_mtime=min_mt, max_mtime=max_mt)
+        candidates.append(
+            _PreparedCandidate(
+                rel_path=f.rel_path,
+                language=f.language,
+                priority=prio,
+                full_content=clean_text,
+                full_tokens=full_tok,
+                skel_content=skel_text,
+                skel_tokens=skel_tok,
+                can_skeletonize=can_skel,
+                redaction_count=file_redactions,
+            )
+        )
+
+    # Sort descending by priority, breaking ties deterministically by relative path
+    candidates.sort(key=lambda c: (-c.priority, c.rel_path))
+    cand_by_path = {c.rel_path: c for c in candidates}
+
+    selected_modes: dict[str, EntryMode] = {}
+
+    if opts.budget is None:
+        for c in candidates:
+            if opts.skeleton and c.can_skeletonize:
+                selected_modes[c.rel_path] = "skeleton"
+            elif opts.auto_skeleton and c.can_skeletonize and c.priority < 30.0:
+                selected_modes[c.rel_path] = "skeleton"
+            else:
+                selected_modes[c.rel_path] = "full"
+    else:
+        per_file_wrap = _wrapper_overhead_per_file(opts.output_format)
+        header_cost = _base_header_overhead(opts.output_format, len(candidates))
+        usable_budget = max(0, opts.budget - header_cost)
+
+        if opts.auto_skeleton:
+            # Check if 100% of files fit in full fidelity
+            total_full_with_wrap = sum(c.full_tokens + per_file_wrap for c in candidates)
+            if total_full_with_wrap <= usable_budget:
+                for c in candidates:
+                    selected_modes[c.rel_path] = "full"
+            else:
+                # Compute headroom so at least the highest-priority file can be full
+                top_upgrade_headroom = 0
+                for c in candidates:
+                    if c.can_skeletonize:
+                        delta = c.full_tokens - c.skel_tokens
+                        if 0 < delta <= int(usable_budget * 0.55):
+                            top_upgrade_headroom = delta
+                        break
+
+                # Phase 1: Pack maximum file coverage at minimum (skeleton) representation
+                # while keeping headroom to upgrade top-priority entrypoints to full.
+                floor_cap = max(1, usable_budget - top_upgrade_headroom)
+                used = 0
+                for c in candidates:
+                    min_mode: EntryMode = "skeleton" if c.can_skeletonize else "full"
+                    min_cost = (
+                        c.skel_tokens if min_mode == "skeleton" else c.full_tokens
+                    ) + per_file_wrap
+                    if used + min_cost <= floor_cap:
+                        selected_modes[c.rel_path] = min_mode
+                        used += min_cost
+
+                # Phase 2: Upgrade highest-priority files (README, entrypoints, recent files)
+                # from skeleton -> full using reserved headroom and any unused budget.
+                for c in candidates:
+                    if selected_modes.get(c.rel_path) == "skeleton":
+                        delta = c.full_tokens - c.skel_tokens
+                        if delta > 0 and used + delta <= usable_budget:
+                            selected_modes[c.rel_path] = "full"
+                            used += delta
+
+                # Phase 3: Fill any remaining slack with additional lower-priority skeletons.
+                for c in candidates:
+                    if c.rel_path not in selected_modes:
+                        min_mode = "skeleton" if c.can_skeletonize else "full"
+                        min_cost = (
+                            c.skel_tokens if min_mode == "skeleton" else c.full_tokens
+                        ) + per_file_wrap
+                        if used + min_cost <= usable_budget:
+                            selected_modes[c.rel_path] = min_mode
+                            used += min_cost
+        else:
+            used = 0
+            for c in candidates:
+                mode = "skeleton" if (opts.skeleton and c.can_skeletonize) else "full"
+                cost = (c.skel_tokens if mode == "skeleton" else c.full_tokens) + per_file_wrap
+                if used + cost <= usable_budget:
+                    selected_modes[c.rel_path] = mode
+                    used += cost
+
+    def _build_lists() -> tuple[list[PackedEntry], list[str]]:
+        inc: list[PackedEntry] = []
+        omit: list[str] = []
+        for c in candidates:
+            m = selected_modes.get(c.rel_path)
+            if m is not None:
+                inc.append(_make_entry(c, m))
+            else:
+                omit.append(c.rel_path)
+        return inc, omit
+
+    entries, omitted = _build_lists()
+    rendered = format_bundle(
+        root_name,
+        entries,
+        omitted,
+        output_format=opts.output_format,
+        budget=opts.budget,
+        redaction_count=sum(e.redaction_count for e in entries),
+        redactions_by_kind=redactions_by_kind,
+    )
+    rendered_tokens = estimate_tokens(rendered, is_code=True)
+
+    # Exact budget convergence guard: trim/downgrade lowest-priority entries if wrapper
+    # tokens caused the rendered document to exceed opts.budget.
+    while opts.budget is not None and rendered_tokens > opts.budget and selected_modes:
+        downgraded = False
+        if opts.auto_skeleton:
+            for c in reversed(candidates):
+                if selected_modes.get(c.rel_path) == "full" and c.can_skeletonize:
+                    selected_modes[c.rel_path] = "skeleton"
+                    downgraded = True
+                    break
+        if not downgraded:
+            for c in reversed(candidates):
+                if c.rel_path in selected_modes:
+                    del selected_modes[c.rel_path]
+                    break
+
+        entries, omitted = _build_lists()
+        rendered = format_bundle(
+            root_name,
+            entries,
+            omitted,
+            output_format=opts.output_format,
+            budget=opts.budget,
+            redaction_count=sum(e.redaction_count for e in entries),
+            redactions_by_kind=redactions_by_kind,
+        )
+        rendered_tokens = estimate_tokens(rendered, is_code=True)
+
+    included_redactions = sum(e.redaction_count for e in entries)
+    return PackResult(
+        root_name=root_name,
+        entries=entries,
+        omitted_files=omitted,
+        total_tokens=rendered_tokens,
+        content_tokens=sum(e.tokens for e in entries),
+        original_repo_tokens=original_repo_tokens,
+        budget=opts.budget,
+        redaction_count=included_redactions if opts.budget is not None else total_redactions,
+        redactions_by_kind=redactions_by_kind,
+        output_format=opts.output_format,
+        rendered=rendered,
+    )
+
+
+def pack_repository(
+    root: str | Path = ".",
+    options: PackOptions | None = None,
+) -> PackResult:
+    """Scan root path and bundle files into a budget-fitted context document."""
+    opts = options or PackOptions()
+    target = Path(root).resolve()
+    files = scan_repository(target, opts.scan_options)
+    root_name = target.name or str(target)
+    return pack_files(files, root_name=root_name, options=opts)

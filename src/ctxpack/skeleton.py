@@ -640,9 +640,14 @@ def _classify_block(core_header: str, language: str) -> str:
     bare = _strip_modifiers(core_header)
     first_token_match = re.match(r"^[A-Za-z_][A-Za-z0-9_]*", bare)
     first_kw = first_token_match.group(0) if first_token_match else ""
+    rest_after_kw = bare[first_token_match.end() :].lstrip() if first_token_match else ""
 
     if first_kw in _CONTROL_KEYWORDS:
         return "skip"
+
+    # A method named `record(...)`, `object(...)`, or `module(...)` has `(` right after its name
+    if rest_after_kw.startswith("("):
+        return "collapse"
 
     # Assignment to an object/array/struct literal: `const MAP = { ... }` or `export const fn = () => { ... }`
     if "=" in bare:
