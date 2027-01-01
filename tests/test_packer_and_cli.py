@@ -248,7 +248,7 @@ class PackerAndCliTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(ver.returncode, 0)
-        self.assertIn("ctxpack 1.0.0", ver.stdout)
+        self.assertIn("ctxpack 1.2.0", ver.stdout)
 
         cli_direct = subprocess.run(
             [sys.executable, "-W", "error", "-m", "ctxpack.cli", "--version"],
@@ -259,7 +259,7 @@ class PackerAndCliTests(unittest.TestCase):
         )
         self.assertEqual(cli_direct.returncode, 0)
         self.assertEqual(cli_direct.stderr, "")
-        self.assertIn("ctxpack 1.0.0", cli_direct.stdout)
+        self.assertIn("ctxpack 1.2.0", cli_direct.stdout)
 
         hlp = subprocess.run(
             [sys.executable, "-m", "ctxpack", "--help"],
@@ -280,6 +280,10 @@ class PackerAndCliTests(unittest.TestCase):
             "models",
             "mcp",
             "audit-secrets",
+            "json",
+            "query",
+            "fetch",
+            "serve",
         ):
             self.assertIn(subcmd, hlp.stdout)
 
@@ -556,8 +560,198 @@ class PackerAndCliTests(unittest.TestCase):
         self.assertEqual(len(resp_lines), 2)
         init_resp = json.loads(resp_lines[0])
         tools_resp = json.loads(resp_lines[1])
-        self.assertEqual(init_resp["result"]["serverInfo"]["version"], "1.0.0")
-        self.assertEqual(len(tools_resp["result"]["tools"]), 5)
+        self.assertEqual(init_resp["result"]["serverInfo"]["version"], "1.2.0")
+        self.assertEqual(len(tools_resp["result"]["tools"]), 8)
+
+    def test_auto_skeleton_compacts_bloated_json_sql_csv_and_yaml_in_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "README.md").write_text("# Data Repo\n\nOverview.\n", encoding="utf-8")
+            bloated_json = {
+                "items": [{"id": i, "label": f"item_{i}", "active": True} for i in range(500)],
+                "embedding": [round(i * 0.001, 4) for i in range(256)],
+            }
+            (root / "catalog.json").write_text(
+                json.dumps(bloated_json, indent=2), encoding="utf-8"
+            )
+            sql_lines = [
+                "CREATE TABLE events (id INT PRIMARY KEY, kind VARCHAR(64));",
+                "INSERT INTO events VALUES "
+                + ", ".join(f"({i}, 'evt_{i}')" for i in range(150))
+                + ";",
+            ]
+            (root / "dump.sql").write_text("\n".join(sql_lines) + "\n", encoding="utf-8")
+            csv_lines = ["id,email,score"] + [
+                f"{i},user{i}@example.com,{i * 1.5}" for i in range(200)
+            ]
+            (root / "metrics.csv").write_text("\n".join(csv_lines) + "\n", encoding="utf-8")
+            yaml_lines = ["service: demo", "endpoints:"] + [
+                f"  - /api/v1/item/{i}" for i in range(80)
+            ]
+            (root / "routes.yaml").write_text("\n".join(yaml_lines) + "\n", encoding="utf-8")
+
+            res = pack_repository(
+                root,
+                PackOptions(budget=2400, auto_skeleton=True),
+            )
+            self.assertLessEqual(res.total_tokens, 2400)
+            self.assertEqual(len(res.entries), 5)
+            by_path = {e.rel_path: e for e in res.entries}
+            self.assertEqual(by_path["catalog.json"].mode, "skeleton")
+            parsed_compacted = json.loads(by_path["catalog.json"].content)
+            self.assertIn("__ctxpack_vector__", parsed_compacted["embedding"])
+            self.assertIn("CREATE TABLE events", by_path["dump.sql"].content)
+            self.assertIn("omitted", by_path["dump.sql"].content)
+            self.assertIn("omitted", by_path["metrics.csv"].content)
+
+    def test_cli_json_compaction_and_5000_depth_bomb_and_byte_limit_rejection(self) -> None:
+        payload = json.dumps(
+            {
+                "vector": [0.125 * (i % 7) for i in range(128)],
+                "records": [{"id": i, "msg": f"hello_{i}"} for i in range(60)],
+            }
+        )
+        out = io.StringIO()
+        err = io.StringIO()
+        rc = main(
+            ["json", "--stdin", "--max-items", "4", "--budget", "500"],
+            stdout=out,
+            stderr=err,
+            stdin=io.StringIO(payload),
+        )
+        self.assertEqual(rc, 0)
+        parsed = json.loads(out.getvalue())
+        self.assertIn("__ctxpack_vector__", parsed["vector"])
+
+        # 5,000-deep nested JSON bomb must reject cleanly (exit 2) without RecursionError
+        bomb = ("[" * 5000) + "1" + ("]" * 5000)
+        err_bomb = io.StringIO()
+        rc_bomb = main(
+            ["json", "--stdin"],
+            stdout=io.StringIO(),
+            stderr=err_bomb,
+            stdin=io.StringIO(bomb),
+        )
+        self.assertEqual(rc_bomb, 2)
+        self.assertIn("max_depth", err_bomb.getvalue())
+
+        # Oversized byte payload must reject cleanly (exit 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            big_file = Path(tmp) / "big.json"
+            big_file.write_text('{"blob": "' + ("a" * 4000) + '"}', encoding="utf-8")
+            err_big = io.StringIO()
+            rc_big = main(
+                ["json", str(big_file), "--max-bytes", "512"],
+                stdout=io.StringIO(),
+                stderr=err_big,
+            )
+            self.assertEqual(rc_big, 2)
+            self.assertIn("max_bytes", err_big.getvalue())
+
+    def test_cli_query_bm25_and_anthropic_envelope_export(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "README.md").write_text("# Demo\n", encoding="utf-8")
+            (root / "src").mkdir()
+            (root / "src" / "rate_limiter.py").write_text(
+                "def check_rate_limit_bucket(ip: str) -> bool:\n    return bool(ip)\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "other.py").write_text(
+                _build_verbose_python_module("OtherModule", 4),
+                encoding="utf-8",
+            )
+
+            out_list = io.StringIO()
+            self.assertEqual(
+                main(["query", "rate limit bucket", str(root), "--list", "--json"], stdout=out_list),
+                0,
+            )
+            ranked = json.loads(out_list.getvalue())
+            self.assertEqual(ranked["hits"][0]["path"], "src/rate_limiter.py")
+
+            out_env = io.StringIO()
+            self.assertEqual(
+                main(
+                    [
+                        "query",
+                        "rate limit bucket",
+                        str(root),
+                        "--budget",
+                        "2k",
+                        "--kv-cache",
+                        "--envelope",
+                        "anthropic",
+                        "--prompt",
+                        "Audit rate limiter",
+                    ],
+                    stdout=out_env,
+                ),
+                0,
+            )
+            env_json = json.loads(out_env.getvalue())
+            blocks = env_json["messages"][0]["content"]
+            self.assertEqual(blocks[0]["cache_control"], {"type": "ephemeral"})
+
+            out_curl = io.StringIO()
+            self.assertEqual(
+                main(
+                    ["bundle", str(root), "--budget", "2k", "--envelope", "openai", "--envelope-curl"],
+                    stdout=out_curl,
+                ),
+                0,
+            )
+            self.assertIn("OPENAI_API_KEY", out_curl.getvalue())
+
+    def test_cli_fetch_ssrf_block_and_live_http_server_include_url(self) -> None:
+        import threading
+        from ctxpack.http_server import create_http_server
+
+        # Default SSRF protection blocks link-local metadata and loopback
+        for blocked_url in (
+            "http://169.254.169.254/latest/meta-data",
+            "http://127.0.0.1:9/health",
+        ):
+            err_ssrf = io.StringIO()
+            rc_ssrf = main(["fetch", blocked_url], stdout=io.StringIO(), stderr=err_ssrf)
+            self.assertEqual(rc_ssrf, 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "app.py").write_text("def run() -> int:\n    return 1\n", encoding="utf-8")
+            srv = create_http_server(root, host="127.0.0.1", port=0, quiet=True)
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            try:
+                openapi_url = f"{srv.base_url}/openapi.json"
+                out_fetch = io.StringIO()
+                rc_fetch = main(
+                    ["fetch", openapi_url, "--allow-private-net", "--budget", "4k"],
+                    stdout=out_fetch,
+                )
+                self.assertEqual(rc_fetch, 0)
+                self.assertIn("openapi", out_fetch.getvalue().lower())
+
+                out_inc = io.StringIO()
+                rc_inc = main(
+                    [
+                        "bundle",
+                        str(root),
+                        "--include-url",
+                        f"{srv.base_url}/health",
+                        "--allow-private-net",
+                        "--envelope",
+                        "gemini",
+                    ],
+                    stdout=out_inc,
+                )
+                self.assertEqual(rc_inc, 0)
+                gem_env = json.loads(out_inc.getvalue())
+                self.assertIn("contents", gem_env)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                thread.join(timeout=3.0)
 
 
 if __name__ == "__main__":

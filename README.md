@@ -3,28 +3,33 @@
 [![CI](https://github.com/RoyceKB0/ctxpack/actions/workflows/ci.yml/badge.svg)](https://github.com/RoyceKB0/ctxpack/actions/workflows/ci.yml)
 [![Live Studio](https://img.shields.io/badge/Live_Workbench-Context_Window_Studio-7c3aed)](https://roycekb0.github.io/ctxpack/)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![MCP 2024-11-05](https://img.shields.io/badge/MCP-stdio_2024--11--05-0ea5e9)](src/ctxpack/mcp_server.py)
+[![OpenAPI 3.1 + HTTP MCP](https://img.shields.io/badge/HTTP_%26_MCP-OpenAPI_3.1_%7C_Streamable_MCP-0ea5e9)](src/ctxpack/http_server.py)
 [![Dependencies: Zero](https://img.shields.io/badge/dependencies-zero-2ea44f)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**`ctxpack` v1.0.0** is a fast, pure-Python (`>=3.10`, **zero external runtime dependencies**) **Context Window Engineering Suite** for LLM code reviews, prompt caching, root-cause debugging, and Model Context Protocol (MCP) agent pipelines.
+**`ctxpack` v1.2.0** is a fast, pure-Python (`>=3.10`, **zero external runtime dependencies**) **Context Window, JSON-Limits & MCP/HTTP Engineering Suite** for LLM code reviews, prompt caching, root-cause debugging, and autonomous agent servers.
 
-> **Interactive Workbench:** Explore squarified token treemaps, 3-tier KV-cache prefix ordering, N-hop PageRank blast-radius slicing, and live 32K–2M context window fill gauges in the browser (100% offline client-side CSP, or drag-and-drop your own `ctxpack tree --json` / `ctxpack bundle --format json` output):
+> **Interactive Workbench:** Explore squarified token treemaps, 3-tier KV-cache prefix ordering, BM25 task query ranking, an interactive **JSON Safety Limits & Float-Vector Compactor Lab**, Anthropic/OpenAI/Gemini HTTP envelope export, and live same-origin `ctxpack serve` workspace syncing in the browser:
 > **[https://roycekb0.github.io/ctxpack/](https://roycekb0.github.io/ctxpack/)**
 
 ---
 
-## Why `ctxpack`?
+## Key Capabilities (`v1.2.0`)
 
-Naive repository concatenators either overflow context windows, abruptly truncate half the codebase, break prompt-cache prefixes on every edit, or leak `.env` credentials into LLM prompts. `ctxpack` treats the context window as a budgeted systems resource:
-
-1. **Fill Any Window (`8K` to `2M`) Without Overflow**: Pass `--window 128k` or `--model claude-sonnet-4` (with automatic output-token reservation and `--fill-target 0.95`) instead of guessing raw token numbers.
-2. **AST & Brace-Aware Signature Skeletonization (`70–87%` Compression)**: Uses Python's stdlib `ast` module for `.py` files and string/comment-immune lexical brace analyzers across TypeScript, JavaScript, C#, Go, Rust, Java, Kotlin, Swift, and C/C++—preserving imports, types, decorators, docstrings, and method signatures while replacing bodies with `...`.
-3. **PageRank Smart-Ranking & N-Hop Blast-Radius Slicing (`--smart-rank`, `ctxpack slice`)**: Resolves intra-repository imports across Python, TS/JS, Rust, Go, C#, and C/C++, runs power-iteration PageRank + git commit-churn hotspot scoring, and slices tight N-hop dependency subgraphs around focal files.
-4. **3-Tier KV-Cache Prefix Ordering (`--kv-cache`)**: Deterministically orders packed entries into **Tier 0** (immutable manifests & top-level docs) $\rightarrow$ **Tier 1** (stable structural API skeletons) $\rightarrow$ **Tier 2** (active full-source files, with volatile focal edits placed last) to maximize Anthropic, OpenAI, and Gemini prefix KV-cache hit rates across iterative coding turns.
-5. **Surgical PR Diff & Crash Traceback Packers (`ctxpack diff`, `ctxpack trace`)**: Extracts only changed diff hunks + complete enclosing AST/brace functions (or `>>>`-annotated crash throw sites across Python, Node/TS, C#/.NET, Go, and Rust logs) fitted strictly to `--budget`.
-6. **Zero-Dependency MCP Stdio Server (`ctxpack mcp`)**: Exposes 5 sandboxed workspace context tools, resources, and review/debug prompts over JSON-RPC 2.0 (`2024-11-05` & `Content-Length` auto-framing) with zero stdout noise.
-7. **Automatic Secret Redaction (`ctxpack.redactor`)**: Replaces AWS keys, GitHub PATs, OpenAI/Anthropic/Google API keys, Slack tokens/webhooks, PEM private keys, JWTs, and `.env` secrets with `[REDACTED:<KIND>]` across bundles, diffs, traces, chunks, and MCP responses.
+1. **Fill Any Context Window (`8K` to `2M`) + BM25 Task Query Ranking (`ctxpack bundle`, `ctxpack query`)**:
+   - Pass `--window 128k` or `--model claude-sonnet-4` (with output-token reservation & `--fill-target 0.95`), or fill the window around a natural-language task via **Okapi BM25 + camelCase/snake_case subword + 1-hop dependency graph propagation** (`ctxpack query "json depth limit in HttpServer"`).
+2. **AST Code Skeletonizer + Bounded JSON / CSV / SQL / YAML Compactor (`70–98%` Compression)**:
+   - **Code**: Python stdlib `ast` signature extractor + string/comment-immune lexical brace extractors across TypeScript, JavaScript, C#, Go, Rust, Java, Kotlin, Swift, and C/C++.
+   - **JSON & JSONL (`ctxpack json`)**: Iterative zero-recursion byte/depth/node validator (`max_bytes=2MB`, `max_depth=32`, `max_total_nodes=50,000` — blocks 5,000-deep `[[[[` bombs in $O(N)$ without `RecursionError`) + schema-preserving compactor collapsing float embedding vectors (`{"__ctxpack_vector__": "float[1536]", ...}`), sampling heterogeneous arrays with inferred `item_schema`, retaining OpenAPI priority keys, and redacting credentials.
+   - **Structured Data (`ctxpack.data_compact`)**: Automatic `--skeleton` / `--auto-skeleton` compaction for `.csv`/`.tsv` (column type & non-null schema inference + head/tail rows), `.sql` dumps (100% `CREATE TABLE` DDL preserved while collapsing bulk `INSERT` & PostgreSQL `COPY` rows), and `.yaml` long sequences.
+3. **Hardened REST API, OpenAPI 3.1 & Streamable HTTP MCP Server (`ctxpack serve`)**:
+   - Local multi-threaded server providing `GET /health`, `GET /openapi.json` (**OpenAPI 3.1.0**), `/api/v1/{tree,models,graph,bundle,slice,diff,trace,json/compact}`, **`POST /mcp` Streamable HTTP MCP**, and same-origin static hosting for Context Window Studio—hardened with `413` body caps, `414`/`431` URI/header caps, `415` media-type checks, `422` iterative JSON bomb protection, `403` path-traversal sandboxing, `401` `hmac.compare_digest` Bearer auth, and per-IP Token Bucket `429` rate limiting (`RateLimit-*` + `Retry-After` headers).
+4. **SSRF-Hardened Remote HTTP Context Fetcher (`ctxpack fetch`, `--include-url`)**:
+   - Streams remote OpenAPI specs, docs, and GitHub `/blob/` URLs (auto-normalized to `raw.githubusercontent.com`) with 16 KB chunked `max_response_bytes` + gzip/deflate decompression-bomb cutoffs, HTML-to-Markdown extraction, DNS-pinned SSRF blocking of loopback/RFC1918/link-local cloud metadata (`169.254.169.254`) and IPv4-mapped IPv6 addresses, and cross-origin redirect `Authorization` header stripping.
+5. **3-Tier KV-Cache Prefix Ordering & LLM HTTP API Envelopes (`--kv-cache`, `--envelope`)**:
+   - Orders entries into **Tier 0** (immutable manifests/docs) $\rightarrow$ **Tier 1** (stable skeletons) $\rightarrow$ **Tier 2** (active full files) and emits byte-validated **Anthropic** (`/v1/messages` splitting Block 1 `cache_control: {"type": "ephemeral"}` prefix from Block 2 active suffix), **OpenAI** (`/v1/chat/completions`), and **Gemini** (`generateContent`) HTTP JSON payloads or shell-safe `curl` commands.
+6. **8-Tool Stdio & HTTP MCP Server (`ctxpack mcp`) + Automatic Secret Redaction (`ctxpack audit-secrets`)**:
+   - Exposes `ctxpack_tree`, `ctxpack_bundle`, `ctxpack_skeleton`, `ctxpack_search`, `ctxpack_audit_secrets`, `ctxpack_slice`, `ctxpack_trace`, and `ctxpack_diff` with 4 MB frame & 32-depth JSON-RPC guards and `[REDACTED:<KIND>]` masking across AWS, GitHub, OpenAI, Anthropic, Google, Slack, PEM, JWT, URL query tokens, and `.env` secrets.
 
 ---
 
@@ -32,38 +37,38 @@ Naive repository concatenators either overflow context windows, abruptly truncat
 
 ```mermaid
 flowchart LR
-    subgraph Inputs["Workspace & Diagnostic Inputs"]
-        R["Repository Files (.gitignore & NUL-byte filtered)"]
-        G["Git Diff / PR Patch"]
-        T["Stack Trace / Compiler Log"]
-        C[".ctxpack.toml / [tool.ctxpack] Profiles"]
+    subgraph Sources["Local & Remote Inputs"]
+        REPO["Workspace Files (Code + JSON/CSV/SQL/YAML)"]
+        GIT["Git Diffs & Stack Traces"]
+        HTTP_IN["Remote URLs (SSRF-Guarded HTTP Fetch)"]
     end
 
-    subgraph Engine["ctxpack v1.0.0 Core Engine (Zero Dependencies)"]
-        RED["Secret Redactor ([REDACTED:KIND])"]
-        GR["Multi-Lang Import Graph + PageRank + Git Hotspots"]
-        SK["Python AST & Polyglot Brace Skeletonizer"]
-        WIN["Model Window Solver (8K..2M) + 3-Tier KV-Cache Sorter"]
+    subgraph Core["ctxpack v1.2.0 Zero-Dependency Engine"]
+        GUARD["Iterative JSON Depth/Byte Guard + Secret Redactor"]
+        RANK["PageRank Import Graph + Okapi BM25 Query Ranker"]
+        COMP["AST/Brace Skeletonizer + Float-Vector/SQL/CSV Compactor"]
+        KV["8K-2M Window Solver + 3-Tier KV-Cache Prefix Sorter"]
     end
 
-    subgraph Outputs["Deliverables & Agent Interfaces"]
-        B["Budget-Fitted Bundles (Markdown / XML / JSON)"]
-        CH["Multi-Chunk Splits (Part 1..N + Global Repo Map)"]
-        MCP["MCP JSON-RPC 2.0 Stdio Server (5 Tools)"]
-        WEB["Context Window Studio (GitHub Pages Treemap)"]
+    subgraph Delivery["14-Command CLI, HTTP/OpenAPI & MCP Surfaces"]
+        BUNDLE["Bundles & Multi-Chunk Splits (MD / XML / JSON)"]
+        ENV["LLM HTTP Envelopes (Anthropic cache_control / OpenAI / Gemini)"]
+        SERVE["ctxpack serve (REST + OpenAPI 3.1 + POST /mcp + RateLimit)"]
+        STDIO["ctxpack mcp (8-Tool JSON-RPC 2.0 Stdio Server)"]
+        STUDIO["Context Window Studio (Live Sync & Offline GitHub Pages)"]
     end
 
-    R --> RED
-    G --> RED
-    T --> RED
-    C --> WIN
-    RED --> GR
-    GR --> SK
-    SK --> WIN
-    WIN --> B
-    WIN --> CH
-    WIN --> MCP
-    B --> WEB
+    REPO --> GUARD
+    GIT --> GUARD
+    HTTP_IN --> GUARD
+    GUARD --> RANK
+    RANK --> COMP
+    COMP --> KV
+    KV --> BUNDLE
+    KV --> ENV
+    KV --> SERVE
+    KV --> STDIO
+    SERVE --> STUDIO
 ```
 
 ---
@@ -78,126 +83,87 @@ cd ctxpack
 python -m pip install -e .
 ```
 
-Or run directly from a checkout without installing:
+Or invoke directly from source via `PYTHONPATH=src python -m ctxpack --help`.
+
+---
+
+## Quick Start Across All 14 CLI Subcommands
+
+### 1–2. Window Fill Gauges & Smart Context Packing (`models`, `bundle`)
 
 ```bash
-PYTHONPATH=src python -m ctxpack --help
+# Evaluate repository footprint across 8K..2M model windows:
+ctxpack models .
+
+# Pack for a 128K window with PageRank smart-ranking, AST + JSON/SQL/CSV auto-skeletons, and KV-cache tiers:
+ctxpack bundle . --window 128k --auto-skeleton --smart-rank --kv-cache --repo-map -o context.md
+
+# Merge a remote OpenAPI spec into the bundle and emit an Anthropic prompt-cached HTTP JSON envelope:
+ctxpack bundle . --window 200k --auto-skeleton --kv-cache \
+  --include-url https://example.com/openapi.json \
+  --envelope anthropic --prompt "Audit auth & rate-limit boundaries" -o anthropic_req.json
+```
+
+### 3. BM25 + 1-Hop Graph Task Query Filler (`query`)
+
+```bash
+# Rank matching modules & symbols via Okapi BM25 + 1-hop dependency graph propagation:
+ctxpack query "json depth limit in HttpServer" . --list
+
+# Fill a 64K context window around top BM25 hits (full source) + skeletonized graph neighbors:
+ctxpack query "json depth limit in HttpServer" . --window 64k --kv-cache -o query-pack.md
+```
+
+### 4. Bounded JSON Safety Validator & Schema Compactor (`json`)
+
+```bash
+# Collapse 1,536-float embedding vectors, sample long arrays with inferred item_schema, and fit 2K tokens:
+ctxpack json response.json --max-depth 16 --max-items 5 --budget 2k -o compact.json
+
+# Pipe JSON Lines (.jsonl) with token-savings telemetry:
+cat events.jsonl | ctxpack json --stdin --jsonl --stats
+```
+
+### 5. SSRF-Hardened Remote HTTP Context Fetcher (`fetch`)
+
+```bash
+# Fetch & pack GitHub source blobs, HTML docs (converted to Markdown), or JSON APIs (blocks 127.0.0.1 & 169.254.169.254 by default):
+ctxpack fetch https://github.com/RoyceKB0/ctxpack/blob/main/pyproject.toml --budget 8k -o remote.md
+```
+
+### 6. Hardened REST API, OpenAPI 3.1 & Streamable HTTP MCP Server (`serve`)
+
+```bash
+# Serve REST endpoints, /openapi.json, Streamable HTTP MCP (POST /mcp), and live Context Window Studio:
+ctxpack serve . --host 127.0.0.1 --port 8765 --max-body-bytes 1m --max-json-depth 24 --rate-limit 120
+```
+
+| Endpoint | Method | Description |
+| :--- | :--- | :--- |
+| `/health` | `GET` | Service health, version, workspace root, and active byte/depth/rate limits. |
+| `/openapi.json` | `GET` | Complete **OpenAPI 3.1.0** schema for contract validation & client codegen. |
+| `/api/v1/tree`, `/models`, `/graph` | `GET` | JSON token treemap, model fill-gauge reports, and PageRank/Mermaid graph. |
+| `/api/v1/bundle`, `/slice`, `/diff`, `/trace` | `POST` | Budget-fitted workspace, blast-radius, git diff, and traceback bundles. |
+| `/api/v1/json/compact` | `POST` | Bounded JSON validation (`413`/`422`) and schema-preserving token compaction. |
+| `/mcp` (`/api/v1/mcp`) | `POST` | **Streamable HTTP MCP** JSON-RPC 2.0 endpoint (`200` response / `202` notification). |
+| `/` (`/index.html`, `/app.js`) | `GET` | Interactive Context Window Studio connected live to the workspace. |
+
+### 7–14. Slicing, Surgical Diffs, Tracebacks, Multi-Chunk Splits, Graphs, Stdio MCP & Secret Audits
+
+```bash
+ctxpack slice src/ctxpack/http_server.py --hops 1 --window 64k --auto-skeleton -o slice.md
+ctxpack diff . --rev HEAD~1..HEAD --budget 16k -o pr-review.md
+pytest 2>&1 | ctxpack trace --stdin --root . --budget 12k -o crash-pack.md
+ctxpack split . --window 32k --out-dir ./chunks
+ctxpack graph . --format mermaid --focus http_server.py -o deps.mmd
+ctxpack tree . --top 10
+ctxpack audit-secrets .
+ctxpack mcp --root .
 ```
 
 ---
 
-## Quick Start Across All 10 CLI Commands
-
-### 1. Evaluate Model Context Windows (`ctxpack models`)
-
-See immediately how your repository fits across local `8K–64K`, frontier `128K–200K`, and long-context `1M–2M` models, along with the recommended packing strategy:
-
-```bash
-ctxpack models .
-```
-
-```text
-ctxpack Context Window Fill-Gauge (Repository: 307,971 tokens)
-
-  Model                 Window   Reserve  Context Fill-Gauge           Remaining  Status  Recommended
-  ───────────────────────────────────────────────────────────────────────────────────────────────────
-  llama-3-8k             8,192     2,048  [████████████████]  >999%            0  ✗ OVER  multi-chunk
-  ollama-16k            16,384     4,096  [████████████████]  >999%            0  ✗ OVER  multi-chunk
-  qwen-coder-32k        32,768     4,096  [████████████████]  >999%            0  ✗ OVER  multi-chunk
-  deepseek-r1-64k       65,536     8,192  [████████████████] 537.1%            0  ✗ OVER  multi-chunk
-  gpt-4o               128,000    16,384  [████████████████] 275.9%            0  ✗ OVER  auto-skeleton
-  deepseek-v3          131,072     8,192  [████████████████] 250.6%            0  ✗ OVER  auto-skeleton
-  claude-sonnet-4      200,000    16,000  [████████████████] 167.4%            0  ✗ OVER  auto-skeleton
-  o3                   200,000    32,768  [████████████████] 184.2%            0  ✗ OVER  auto-skeleton
-  claude-sonnet-1m   1,000,000    32,000  [█████░░░░░░░░░░░]  31.8%      660,029  ✓ FITS  full
-  gemini-2.5-pro     1,048,576    65,536  [█████░░░░░░░░░░░]  31.3%      675,069  ✓ FITS  full
-  gemini-2m          2,097,152    65,536  [██░░░░░░░░░░░░░░]  15.2%    1,723,645  ✓ FITS  full
-```
-
-### 2. Pack a Repository to Fill a Context Window (`ctxpack bundle`)
-
-```bash
-# Fill a 128K window (reserving output headroom) with PageRank smart-ranking,
-# adaptive AST skeletonization, architectural repo map, and 3-tier KV-cache ordering:
-ctxpack bundle . --window 128k --auto-skeleton --smart-rank --kv-cache --repo-map -o context.md
-
-# Target a named model profile directly and emit Claude-friendly XML:
-ctxpack bundle . --model claude-sonnet-4 --auto-skeleton --kv-cache --format xml -o context.xml
-```
-
-### 3. N-Hop Dependency Blast-Radius Slicing (`ctxpack slice`)
-
-Pack *only* the target file(s) and their N-hop intra-repository imports & dependents:
-
-```bash
-# Inspect the 1-hop dependency blast radius around packer.py:
-ctxpack slice packer.py --hops 1 --list
-
-# Bundle the 2-hop blast radius keeping packer.py in full and degrading outer hops as needed:
-ctxpack slice src/ctxpack/packer.py --hops 2 --window 64k --auto-skeleton --kv-cache -o slice.md
-```
-
-### 4. Surgical Git Diff & PR Review Packer (`ctxpack diff`)
-
-Extracts changed hunks alongside complete enclosing Python `ast` / brace-language functions and sibling file skeletons:
-
-```bash
-# Pack uncommitted or staged git changes with enclosing functions fitted to 16K tokens:
-ctxpack diff . --staged --budget 16k -o pr-review.md
-
-# Diff a branch range or pipe a unified patch via --stdin:
-ctxpack diff . --rev HEAD~1..HEAD --window 64k --format markdown -o commit-review.md
-git diff | ctxpack diff . --stdin --budget 12k
-```
-
-### 5. Stack Trace & Compiler Diagnostic Root-Cause Packer (`ctxpack trace`)
-
-Parses Python tracebacks, Node.js/V8 stacks, TypeScript `tsc`, C#/.NET & MSBuild `CS*` errors, Go panics, and Rust `cargo` diagnostics (stripping ANSI colors & UTF-8 BOMs), resolves workspace files across container/OS path prefixes, marks crash lines with `>>>`, and redacts secrets from logs:
-
-```bash
-pytest 2>&1 | ctxpack trace --stdin --root . --budget 12k -o bug-context.md
-ctxpack trace crash.log --root . --format xml -o bug-context.xml
-```
-
-### 6. Multi-Chunk Context Window Splitter (`ctxpack split`)
-
-Feed 100% of a massive codebase across `N` directory-coherent chunks (`part-01-of-0N.md`), each carrying a shared `Global File Index & Directory Map` header:
-
-```bash
-ctxpack split . --window 32k --out-dir ./chunks
-```
-
-### 7. Dependency Centrality, Architectural Map & Mermaid Graph (`ctxpack graph`)
-
-```bash
-ctxpack graph . --top 15
-ctxpack graph . --format mermaid --focus packer.py -o deps.mmd
-ctxpack graph . --format map
-```
-
-### 8. Token Footprint Treemap (`ctxpack tree`)
-
-```bash
-ctxpack tree . --top 8
-ctxpack tree . --json > tree.json  # Drag-and-drop directly into Context Window Studio!
-```
-
-### 9. Pre-Commit & CI Secret Auditing (`ctxpack audit-secrets`)
-
-```bash
-ctxpack audit-secrets .          # Exits 0 when clean, 1 if secrets are found
-ctxpack audit-secrets . --json
-```
-
-### 10. Built-In MCP Stdio Server (`ctxpack mcp`)
-
-Start the zero-dependency JSON-RPC 2.0 MCP server (`2024-11-05` & `2025-03-26`):
-
-```bash
-ctxpack mcp --root /path/to/repository
-```
-
-Add `ctxpack` to **Claude Desktop**, **Cursor**, or **Antigravity** (`mcp.json` / `claude_desktop_config.json`):
+## MCP Configuration (8 Sandboxed Workspace Tools)
 
 ```json
 {
@@ -210,119 +176,86 @@ Add `ctxpack` to **Claude Desktop**, **Cursor**, or **Antigravity** (`mcp.json` 
 }
 ```
 
-Exposed MCP capabilities (verified `0` errors / `0` warnings / `0` stdout noise under `mcp-doctor probe`):
-- **Tools**: `ctxpack_tree`, `ctxpack_bundle`, `ctxpack_skeleton`, `ctxpack_search`, `ctxpack_audit_secrets` (all sandboxed against path traversal outside `--root` with automatic secret redaction).
-- **Resources**: `ctxpack://profile/summary`, `ctxpack://map/files`.
-- **Prompts**: `architecture-review`, `bug-investigation`.
+Tools exposed over both `ctxpack mcp` (stdio) and `ctxpack serve` (`POST /mcp`):
+`ctxpack_tree`, `ctxpack_bundle`, `ctxpack_skeleton`, `ctxpack_search`, `ctxpack_audit_secrets`, `ctxpack_slice`, `ctxpack_trace`, and `ctxpack_diff`—guarded by `McpJsonLimits(max_frame_bytes=4_194_304, max_json_depth=32)`.
 
 ---
 
-## Declarative Project Profiles (`.ctxpack.toml` / `pyproject.toml`)
-
-Configure reusable team presets in `.ctxpack.toml` (or under `[tool.ctxpack]` in `pyproject.toml`):
+## Declarative Configuration (`.ctxpack.toml` / `pyproject.toml`)
 
 ```toml
-# .ctxpack.toml
 window = "128k"
 auto_skeleton = true
 smart_rank = true
 kv_cache = true
 repo_map = true
-exclude = ["docs/**", "**/*.snap"]
+
+[json_limits]
+max_bytes = "2m"
+max_depth = 24
+max_items = 8
+max_keys = 80
+collapse_numeric_vectors = true
+
+[http]
+host = "127.0.0.1"
+port = 8765
+max_body_bytes = "1m"
+rate_limit = 120
+allow_private_net = false
 
 [profiles.pr-review]
 window = "64k"
 format = "xml"
-
-[profiles.api-surface]
-skeleton = true
-budget = "16k"
-include = ["src/**"]
 ```
-
-Run any profile with:
-
-```bash
-ctxpack bundle . --profile pr-review -o review.xml
-```
-
----
-
-## Skeletonization Compression Benchmarks
-
-Measured on `ctxpack`'s core Python modules (`ast`-verified parseable Python output):
-
-| Module | Full Tokens | Skeleton Tokens | Token Reduction |
-| :--- | ---: | ---: | ---: |
-| `src/ctxpack/cli.py` | 15,429 | 1,682 | **89.1%** |
-| `src/ctxpack/skeleton.py` | 9,959 | 1,420 | **85.7%** |
-| `src/ctxpack/scanner.py` | 5,129 | 918 | **82.1%** |
-| `src/ctxpack/packer.py` | 7,890 | 1,498 | **81.0%** |
-| `src/ctxpack/redactor.py` | 3,322 | 796 | **76.0%** |
-| `src/ctxpack/tokenizer.py` | 2,382 | 610 | **74.4%** |
 
 ---
 
 ## Python SDK Reference
 
-Every subsystem in `ctxpack` is strictly typed (`py.typed`) and importable as a clean Python library:
-
 ```python
 from ctxpack import (
+    JsonLimits,
     PackOptions,
     ScanOptions,
-    build_dependency_graph,
+    build_http_envelope,
+    compact_json_text,
     compute_window_budget,
-    evaluate_window_fill,
     pack_repository,
-    pack_trace_from_repo,
-    redact_secrets,
-    scan_repository,
-    skeletonize,
-    slice_around,
-    split_repository,
+    query_repository,
 )
 
-# 1. Compute safe input budget for a 128K model window and pack with PageRank + KV-cache tiers
-budget = compute_window_budget(model="gpt-4o", fill_target=0.95)
-bundle = pack_repository(
+# 1. BM25 + 1-hop dependency graph context window fill
+query_pack, hits = query_repository(
+    "json depth limit and token bucket rate limiter",
     ".",
-    PackOptions(
-        budget=budget,
-        auto_skeleton=True,
-        smart_rank=True,
-        kv_cache_order=True,
-        include_repo_map=True,
-        scan_options=ScanOptions(exclude_globs=("docs/**",)),
-    ),
+    window="64k",
+    kv_cache_order=True,
+    scan_options=ScanOptions(include_globs=("src/**",)),
 )
-print(f"Packed {len(bundle.entries)} files ({bundle.full_count} full, {bundle.skeleton_count} skeleton)")
+print(f"Top BM25 hit: {hits[0].rel_path} (score={hits[0].score:.2f}) | Packed: {len(query_pack.entries)} files")
 
-# 2. Build multi-language import graph & slice 1-hop blast radius around packer.py
-files = scan_repository(".", ScanOptions(include_globs=("src/**",)))
-graph = build_dependency_graph(files)
-blast_radius = slice_around(graph, ["packer.py"], hops=1)
-print("Top central module:", graph.top_central(1)[0].rel_path, "Slice count:", len(blast_radius))
+# 2. Build an Anthropic prompt-cached HTTP API request envelope
+envelope = build_http_envelope(
+    query_pack,
+    provider="anthropic",
+    prompt="Review request body, JSON depth, and rate-limit enforcement.",
+)
+print("Anthropic Block 1 cache_control:", envelope["messages"][0]["content"][0]["cache_control"])
 
-# 3. Pack a root-cause crash debug bundle from a traceback
-tb = 'Traceback (most recent call last):\n  File "src/ctxpack/packer.py", line 120, in pack_files\nValueError: bad budget\n'
-debug_pack = pack_trace_from_repo(tb, ".", budget=4000)
-print("Matched crash files:", [m.rel_path for m in debug_pack.matched_files])
-
-# 4. Split repository into self-contained 32K chunks & evaluate window fill gauges
-chunks = split_repository(".", chunk_budget=32_000, scan_options=ScanOptions(include_globs=("src/**",)))
-reports = evaluate_window_fill(bundle.original_repo_tokens)
-sample_env = "DATABASE_PASSWORD=" + "Pr0d_Vault_Secret_99!"
-clean = redact_secrets(sample_env, file_path=".env")
-skel = skeletonize(files[0].content, file_path=files[0].rel_path)
-print(f"Chunks: {chunks.chunk_count} | Models evaluated: {len(reports)} | Redactions: {clean.total_count}")
+# 3. Validate & compact bloated JSON with float-vector collapsing
+raw_json = '{"embedding": [' + ", ".join("0.0125" for _ in range(64)) + '], "ok": true}'
+compacted = compact_json_text(raw_json, limits=JsonLimits(max_depth=16, vector_min_len=16))
+budget = compute_window_budget(model="gpt-4o")
+bundle = pack_repository(".", PackOptions(budget=budget, auto_skeleton=True, smart_rank=True))
+print(f"JSON saved {compacted.saved_tokens} tokens | Repo bundle: {bundle.total_tokens} tokens")
 ```
 
 ---
 
 ## Development & Testing
 
-Run the complete zero-dependency test suite (`245+` unit & integration tests across all 10 subsystems and Web Studio assets):
+Run the full zero-dependency test suite (`420+` unit, security, HTTP, MCP, and Studio integration tests):
 
 ```bash
 PYTHONPATH=src python -W error -m unittest discover -s tests -v

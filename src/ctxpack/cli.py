@@ -1,8 +1,9 @@
-"""Command-line interface for ctxpack v1.0.0 (10-command context window engineering suite)."""
+"""Command-line interface for ctxpack v1.2.0 (14-command context window & HTTP/MCP suite)."""
 
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import json
 import sys
 from pathlib import Path
@@ -11,13 +12,26 @@ from typing import Any, Literal, Sequence, TextIO
 from ctxpack import __version__
 from ctxpack.chunker import split_repository
 from ctxpack.config import CtxpackConfig, load_config
-from ctxpack.git_ctx import build_diff_bundle
+from ctxpack.envelopes import EnvelopeProvider, render_http_envelope
+from ctxpack.git_ctx import build_diff_bundle, compute_git_hotspots
 from ctxpack.graph import (
     SliceDirection,
     build_dependency_graph,
     render_mermaid_graph,
     render_repo_map,
     slice_around,
+)
+from ctxpack.http_fetch import (
+    HttpFetchLimits,
+    fetch_url_context,
+    pack_urls,
+    parse_header_specs,
+)
+from ctxpack.http_server import HttpServerLimits, run_http_server
+from ctxpack.json_limits import (
+    JsonLimitExceededError,
+    JsonLimits,
+    compact_json_text,
 )
 from ctxpack.mcp_server import serve_stdio
 from ctxpack.models import (
@@ -27,7 +41,12 @@ from ctxpack.models import (
     parse_token_spec,
     render_models_table,
 )
-from ctxpack.packer import BundleFormat, PackOptions, pack_repository
+from ctxpack.packer import BundleFormat, PackOptions, PackResult, pack_files, pack_repository
+from ctxpack.ranker import (
+    pack_query_context,
+    rank_files_for_query,
+    render_relevance_leaderboard,
+)
 from ctxpack.redactor import audit_files_for_secrets
 from ctxpack.scanner import ScanOptions, ScannedFile, scan_repository
 from ctxpack.skeleton import skeletonize, supports_skeleton
@@ -213,7 +232,7 @@ def _add_window_budget_args(parser: argparse.ArgumentParser) -> None:
         "--model",
         default=None,
         metavar="MODEL",
-        help="Target LLM profile id or alias (e.g. gpt-4o, claude-sonnet, qwen-coder-32k, gemini-1m)",
+        help="Target LLM profile id or alias (e.g. gpt-4o, claude-sonnet-4, qwen-coder-32k, gemini-2m)",
     )
     parser.add_argument(
         "--window",
@@ -236,14 +255,39 @@ def _add_window_budget_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_envelope_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--envelope",
+        choices=("openai", "anthropic", "gemini"),
+        default=None,
+        help="Wrap packed bundle in a validated OpenAI, Anthropic (cache_control), or Gemini HTTP JSON envelope",
+    )
+    parser.add_argument(
+        "--envelope-curl",
+        action="store_true",
+        help="When --envelope is set, emit a shell-safe curl invocation using provider env-var keys",
+    )
+    parser.add_argument(
+        "--prompt",
+        default="Analyze this repository context.",
+        help="User task prompt embedded inside --envelope payload",
+    )
+    parser.add_argument(
+        "--system-prompt",
+        default=None,
+        help="Custom system/developer instruction embedded inside --envelope payload",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
-    """Construct the top-level ctxpack v1.0.0 CLI ArgumentParser (10 subcommands)."""
+    """Construct the top-level ctxpack v1.2.0 CLI ArgumentParser (14 subcommands)."""
     parser = argparse.ArgumentParser(
         prog="ctxpack",
         description=(
-            "Zero-dependency context window engineering suite: AST signature skeletonizer, "
-            "PageRank blast-radius slicer, surgical git diff & stack-trace packers, "
-            "KV-cache window optimizer, multi-chunk splitter, and MCP stdio server."
+            "Zero-dependency context window, JSON-limits, and MCP/HTTP engineering suite: "
+            "AST & JSON/SQL/CSV skeletonizer, PageRank blast-radius slicer, BM25 query filler, "
+            "surgical git diff & stack-trace packers, SSRF-hardened HTTP fetcher, "
+            "OpenAPI 3.1 REST + Streamable HTTP/stdio MCP server, and treemap studio."
         ),
     )
     parser.add_argument(
@@ -281,7 +325,7 @@ def build_parser() -> argparse.ArgumentParser:
     # 2. ctxpack bundle
     bundle_parser = subparsers.add_parser(
         "bundle",
-        help="Pack repository into a token-budgeted Markdown, XML, or JSON context bundle",
+        help="Pack repository (and optional remote URLs) into a token-budgeted context bundle or LLM HTTP envelope",
     )
     _add_common_scan_args(bundle_parser)
     _add_window_budget_args(bundle_parser)
@@ -290,13 +334,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--skeleton",
         action="store_true",
         default=None,
-        help="Skeletonize all supported source files to structural API signatures",
+        help="Skeletonize all supported code, JSON, CSV, SQL, and YAML files",
     )
     skel_group.add_argument(
         "--auto-skeleton",
         action="store_true",
         default=None,
-        help="Keep high-priority files in full and degrade remaining files to skeletons to fit budget",
+        help="Keep high-priority files in full and degrade remaining code/data files to skeletons to fit budget",
     )
     bundle_parser.add_argument(
         "--smart-rank",
@@ -336,6 +380,61 @@ def build_parser() -> argparse.ArgumentParser:
         help="Dependency traversal direction for --focus (default: both)",
     )
     bundle_parser.add_argument(
+        "--json-max-depth",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Override maximum JSON nesting depth during JSON file skeleton compaction",
+    )
+    bundle_parser.add_argument(
+        "--json-max-items",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Override maximum retained array elements during JSON file skeleton compaction",
+    )
+    bundle_parser.add_argument(
+        "--json-max-keys",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Override maximum retained object keys during JSON file skeleton compaction",
+    )
+    bundle_parser.add_argument(
+        "--json-max-str",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Override maximum string length during JSON file skeleton compaction",
+    )
+    bundle_parser.add_argument(
+        "--json-max-bytes",
+        default=None,
+        metavar="BYTES",
+        help="Override maximum byte limit for JSON file compaction (e.g. 2m)",
+    )
+    bundle_parser.add_argument(
+        "--include-url",
+        action="append",
+        default=[],
+        metavar="URL",
+        help="Fetch remote HTTP/HTTPS document or OpenAPI/GitHub URL and merge into bundle (repeatable)",
+    )
+    bundle_parser.add_argument(
+        "--header",
+        action="append",
+        default=[],
+        metavar="K:V",
+        help="Custom HTTP header for --include-url requests (repeatable)",
+    )
+    bundle_parser.add_argument(
+        "--allow-private-net",
+        action="store_true",
+        default=None,
+        help="Permit loopback/private-network targets when using --include-url",
+    )
+    _add_envelope_args(bundle_parser)
+    bundle_parser.add_argument(
         "--format",
         choices=("markdown", "xml", "json"),
         default=None,
@@ -353,7 +452,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--output",
         default=None,
         metavar="FILE",
-        help="Write packed bundle to FILE instead of stdout",
+        help="Write packed bundle or HTTP envelope to FILE instead of stdout",
     )
 
     # 3. ctxpack slice
@@ -433,6 +532,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="as_json",
         help="When combined with --list, emit slice table as JSON (otherwise sets --format json)",
     )
+    _add_envelope_args(slice_parser)
     slice_parser.add_argument(
         "--format",
         choices=("markdown", "xml", "json"),
@@ -741,11 +841,364 @@ def build_parser() -> argparse.ArgumentParser:
         help="Emit audit findings as structured JSON",
     )
 
+    # 11. ctxpack json
+    json_parser = subparsers.add_parser(
+        "json",
+        help="Validate JSON byte/depth/node limits and schema-compact JSON/JSONL within a token budget",
+    )
+    json_parser.add_argument(
+        "json_file",
+        nargs="?",
+        default=None,
+        help="Path to .json or .jsonl/.ndjson file, or '-' for stdin",
+    )
+    json_parser.add_argument(
+        "--stdin",
+        action="store_true",
+        help="Read raw JSON or JSONL payload from standard input",
+    )
+    _add_config_args(json_parser)
+    json_parser.add_argument(
+        "--budget",
+        default=None,
+        metavar="TOKENS",
+        help="Target maximum token budget for compacted JSON output (e.g. 2k, 8k)",
+    )
+    json_parser.add_argument(
+        "--max-bytes",
+        default=None,
+        metavar="BYTES",
+        help="Hard UTF-8 byte ceiling before parsing (default: 2m)",
+    )
+    json_parser.add_argument(
+        "--max-depth",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Maximum allowed JSON object/array nesting depth (default: 32)",
+    )
+    json_parser.add_argument(
+        "--max-nodes",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Maximum total JSON container & scalar nodes allowed (default: 50000)",
+    )
+    json_parser.add_argument(
+        "--max-items",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Maximum representative items retained per array (default: 10)",
+    )
+    json_parser.add_argument(
+        "--max-keys",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Maximum keys retained per wide JSON object (default: 100)",
+    )
+    json_parser.add_argument(
+        "--max-str",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Maximum characters retained per string value (default: 400)",
+    )
+    json_parser.add_argument(
+        "--no-collapse-vectors",
+        action="store_true",
+        help="Disable collapsing numeric float/int embedding arrays",
+    )
+    json_parser.add_argument(
+        "--jsonl",
+        action="store_true",
+        help="Parse and compact multi-record JSON Lines (.jsonl / .ndjson)",
+    )
+    json_parser.add_argument(
+        "--compact",
+        action="store_true",
+        help="Emit single-line compact JSON separators instead of 2-space indentation",
+    )
+    json_parser.add_argument(
+        "--stats",
+        "--report-json",
+        action="store_true",
+        dest="report_stats",
+        help="Emit JSON wrapper containing both compacted payload and token-savings telemetry",
+    )
+    json_parser.add_argument(
+        "--no-redact",
+        action="store_true",
+        default=None,
+        help="Disable automatic secret & URL query-token redaction",
+    )
+    json_parser.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        metavar="FILE",
+        help="Write compacted JSON output to FILE instead of stdout",
+    )
+
+    # 12. ctxpack query
+    query_parser = subparsers.add_parser(
+        "query",
+        help="Fill a context window using Okapi BM25 + subword + 1-hop dependency graph ranking",
+    )
+    query_parser.add_argument(
+        "query",
+        help="Natural-language or symbol query (e.g. 'json depth limit in HttpServer')",
+    )
+    _add_common_scan_args(query_parser)
+    _add_window_budget_args(query_parser)
+    q_skel_group = query_parser.add_mutually_exclusive_group()
+    q_skel_group.add_argument(
+        "--auto-skeleton",
+        action="store_true",
+        default=None,
+        help="Keep top BM25 hits in full and degrade supporting files to skeletons (default)",
+    )
+    q_skel_group.add_argument(
+        "--no-auto-skeleton",
+        action="store_true",
+        help="Include only full-fidelity files without skeleton degradation",
+    )
+    q_skel_group.add_argument(
+        "--skeleton",
+        action="store_true",
+        default=None,
+        help="Skeletonize all files in the query context pack",
+    )
+    query_parser.add_argument(
+        "--kv-cache",
+        action="store_true",
+        default=None,
+        help="Order packed query context into 3-tier KV-cache prefix structure",
+    )
+    query_parser.add_argument(
+        "--repo-map",
+        action="store_true",
+        default=None,
+        help="Include architectural Repository Map alongside Relevance Leaderboard (default)",
+    )
+    query_parser.add_argument(
+        "--no-repo-map",
+        action="store_true",
+        help="Omit architectural Repository Map section",
+    )
+    query_parser.add_argument(
+        "--list",
+        action="store_true",
+        dest="list_only",
+        help="Display ranked BM25 + graph relevance hits without packing source files",
+    )
+    query_parser.add_argument(
+        "--top",
+        type=int,
+        default=15,
+        help="Maximum hits shown when --list is specified (default: 15)",
+    )
+    query_parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit ranked hits as JSON when --list is set (otherwise sets --format json)",
+    )
+    _add_envelope_args(query_parser)
+    query_parser.add_argument(
+        "--format",
+        choices=("markdown", "xml", "json"),
+        default=None,
+        dest="output_format",
+        help="Output bundle format (default: markdown)",
+    )
+    query_parser.add_argument(
+        "--no-redact",
+        action="store_true",
+        default=None,
+        help="Disable automatic secret redaction",
+    )
+    query_parser.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        metavar="FILE",
+        help="Write query context bundle to FILE instead of stdout",
+    )
+
+    # 13. ctxpack fetch
+    fetch_parser = subparsers.add_parser(
+        "fetch",
+        help="Fetch remote HTTP/HTTPS specs, GitHub blobs, or docs with SSRF & byte-cap protection",
+    )
+    fetch_parser.add_argument(
+        "urls",
+        nargs="+",
+        help="One or more HTTP/HTTPS URLs to fetch and pack",
+    )
+    _add_config_args(fetch_parser)
+    _add_window_budget_args(fetch_parser)
+    fetch_parser.add_argument(
+        "--max-bytes",
+        default=None,
+        metavar="BYTES",
+        help="Maximum response size in bytes per URL (default: 2m)",
+    )
+    fetch_parser.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        metavar="SEC",
+        help="Per-request HTTP timeout in seconds (default: 15.0)",
+    )
+    fetch_parser.add_argument(
+        "--max-redirects",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Maximum validated HTTP redirects allowed per URL (default: 4)",
+    )
+    fetch_parser.add_argument(
+        "--allow-private-net",
+        action="store_true",
+        default=None,
+        help="Allow fetching loopback / RFC1918 / link-local hosts (blocked by default for SSRF safety)",
+    )
+    fetch_parser.add_argument(
+        "--header",
+        action="append",
+        default=[],
+        metavar="K:V",
+        help="Custom request header 'Name: Value' (repeatable; stripped on cross-host redirects)",
+    )
+    fetch_parser.add_argument(
+        "--no-auto-skeleton",
+        action="store_true",
+        help="Disable automatic skeleton/JSON compaction when fitting budget",
+    )
+    _add_envelope_args(fetch_parser)
+    fetch_parser.add_argument(
+        "--format",
+        choices=("markdown", "xml", "json"),
+        default=None,
+        dest="output_format",
+        help="Output bundle format (default: markdown)",
+    )
+    fetch_parser.add_argument(
+        "--no-redact",
+        action="store_true",
+        default=None,
+        help="Disable automatic secret & URL query-parameter redaction",
+    )
+    fetch_parser.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        metavar="FILE",
+        help="Write fetched context bundle to FILE instead of stdout",
+    )
+
+    # 14. ctxpack serve
+    serve_parser = subparsers.add_parser(
+        "serve",
+        help="Run hardened local HTTP REST API, OpenAPI 3.1, Streamable HTTP MCP (/mcp), and Studio server",
+    )
+    serve_parser.add_argument(
+        "path",
+        nargs="?",
+        default=None,
+        help="Workspace root directory to serve (default: current directory)",
+    )
+    serve_parser.add_argument(
+        "--root",
+        default=None,
+        metavar="DIR",
+        help="Workspace root directory (overrides positional path)",
+    )
+    _add_config_args(serve_parser)
+    serve_parser.add_argument(
+        "--host",
+        default=None,
+        help="Bind host address (default: 127.0.0.1)",
+    )
+    serve_parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="Bind TCP port (default: 8765; use 0 for OS-assigned ephemeral port)",
+    )
+    serve_parser.add_argument(
+        "--max-body-bytes",
+        default=None,
+        metavar="BYTES",
+        help="Maximum HTTP request body bytes before 413 rejection (default: 1m)",
+    )
+    serve_parser.add_argument(
+        "--max-json-depth",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Maximum request JSON nesting depth before 422 rejection (default: 24)",
+    )
+    serve_parser.add_argument(
+        "--max-json-keys",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Maximum keys per request JSON object (default: 200)",
+    )
+    serve_parser.add_argument(
+        "--max-json-items",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Maximum items per request JSON array (default: 500)",
+    )
+    serve_parser.add_argument(
+        "--rate-limit",
+        type=int,
+        default=None,
+        metavar="RPM",
+        help="Per-IP Token Bucket refill rate in requests/minute (default: 120)",
+    )
+    serve_parser.add_argument(
+        "--rate-burst",
+        type=int,
+        default=None,
+        metavar="BURST",
+        help="Per-IP Token Bucket burst capacity (default: 30)",
+    )
+    serve_parser.add_argument(
+        "--auth-token",
+        default=None,
+        metavar="TOKEN",
+        help="Require 'Authorization: Bearer <TOKEN>' on /api/* and /mcp endpoints",
+    )
+    serve_parser.add_argument(
+        "--cors-origin",
+        action="append",
+        default=[],
+        metavar="ORIGIN",
+        help="Allowed CORS Origin header value (repeatable)",
+    )
+    serve_parser.add_argument(
+        "--docs-dir",
+        default=None,
+        metavar="DIR",
+        help="Directory containing Context Window Studio static assets (index.html, styles.css, app.js)",
+    )
+    serve_parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Suppress HTTP access log lines on stderr",
+    )
+
     return parser
 
 
 # ---------------------------------------------------------------------------
-# Configuration & Budget Resolution Helpers
+# Configuration, Limits & Budget Resolution Helpers
 # ---------------------------------------------------------------------------
 
 
@@ -798,14 +1251,17 @@ def _resolve_effective_budget(
         except ValueError as exc:
             raise ValueError(f"Token budget must be a positive integer or shorthand ({exc})") from exc
 
-    # CLI --model or --window overrides config file budget
     if cli_model is not None or cli_window is not None:
         eff_reserve = (
             parse_token_spec(cli_reserve)
             if cli_reserve is not None
             else (parse_token_spec(cfg.reserve_output) if cfg.reserve_output is not None else None)
         )
-        eff_fill = cli_fill if cli_fill is not None else (cfg.fill_target if cfg.fill_target is not None else 0.95)
+        eff_fill = (
+            cli_fill
+            if cli_fill is not None
+            else (cfg.fill_target if cfg.fill_target is not None else 0.95)
+        )
         return compute_window_budget(
             model=cli_model,
             window=cli_window,
@@ -813,7 +1269,6 @@ def _resolve_effective_budget(
             fill_target=eff_fill,
         )
 
-    # Fall back to config file budget or config file model/window
     if cfg.budget is not None:
         return parse_token_spec(cfg.budget)
 
@@ -823,7 +1278,11 @@ def _resolve_effective_budget(
             if cli_reserve is not None
             else (parse_token_spec(cfg.reserve_output) if cfg.reserve_output is not None else None)
         )
-        eff_fill = cli_fill if cli_fill is not None else (cfg.fill_target if cfg.fill_target is not None else 0.95)
+        eff_fill = (
+            cli_fill
+            if cli_fill is not None
+            else (cfg.fill_target if cfg.fill_target is not None else 0.95)
+        )
         return compute_window_budget(
             model=cfg.model,
             window=cfg.window,
@@ -849,6 +1308,82 @@ def _resolve_redact(args: argparse.Namespace, cfg: CtxpackConfig) -> bool:
     if cfg.redact is not None:
         return cfg.redact
     return True
+
+
+def _resolve_bundle_json_limits(
+    args: argparse.Namespace,
+    cfg: CtxpackConfig,
+) -> JsonLimits | None:
+    base = cfg.json_limits
+    kw: dict[str, Any] = {}
+    if getattr(args, "json_max_depth", None) is not None:
+        if args.json_max_depth <= 0:
+            raise ValueError("--json-max-depth must be >= 1")
+        kw["max_depth"] = args.json_max_depth
+    if getattr(args, "json_max_items", None) is not None:
+        if args.json_max_items <= 0:
+            raise ValueError("--json-max-items must be >= 1")
+        kw["max_array_items"] = args.json_max_items
+    if getattr(args, "json_max_keys", None) is not None:
+        if args.json_max_keys <= 0:
+            raise ValueError("--json-max-keys must be >= 1")
+        kw["max_keys_per_object"] = args.json_max_keys
+    if getattr(args, "json_max_str", None) is not None:
+        if args.json_max_str < 8:
+            raise ValueError("--json-max-str must be >= 8")
+        kw["max_string_chars"] = args.json_max_str
+    if getattr(args, "json_max_bytes", None) is not None:
+        kw["max_bytes"] = parse_token_spec(args.json_max_bytes)
+
+    if not kw:
+        return base
+    return replace(base if base is not None else JsonLimits(), **kw)
+
+
+def _resolve_fetch_limits(args: argparse.Namespace, cfg: CtxpackConfig) -> HttpFetchLimits:
+    base = HttpFetchLimits()
+    hcfg = cfg.http
+    kw: dict[str, Any] = {}
+    if hcfg is not None:
+        if hcfg.max_response_bytes is not None:
+            kw["max_response_bytes"] = hcfg.max_response_bytes
+        if hcfg.timeout_sec is not None:
+            kw["timeout_sec"] = hcfg.timeout_sec
+        if hcfg.max_redirects is not None:
+            kw["max_redirects"] = hcfg.max_redirects
+        if hcfg.allow_private_net is not None:
+            kw["allow_private_net"] = hcfg.allow_private_net
+
+    if getattr(args, "max_bytes", None) is not None:
+        kw["max_response_bytes"] = parse_token_spec(args.max_bytes)
+    if getattr(args, "timeout", None) is not None:
+        if args.timeout <= 0:
+            raise ValueError("--timeout must be positive")
+        kw["timeout_sec"] = float(args.timeout)
+    if getattr(args, "max_redirects", None) is not None:
+        if args.max_redirects < 0:
+            raise ValueError("--max-redirects must be >= 0")
+        kw["max_redirects"] = int(args.max_redirects)
+    if getattr(args, "allow_private_net", None) is True:
+        kw["allow_private_net"] = True
+
+    return replace(base, **kw) if kw else base
+
+
+def _maybe_wrap_envelope(result: PackResult, args: argparse.Namespace) -> str:
+    provider: EnvelopeProvider | None = getattr(args, "envelope", None)
+    if provider is None:
+        return result.rendered
+    payload_file = Path(args.output).name if getattr(args, "output", None) else "payload.json"
+    return render_http_envelope(
+        result,
+        provider=provider,
+        prompt=getattr(args, "prompt", "Analyze this repository context."),
+        model=getattr(args, "model", None),
+        system_prompt=getattr(args, "system_prompt", None),
+        as_curl=bool(getattr(args, "envelope_curl", False)),
+        payload_file=payload_file,
+    )
 
 
 def _write_or_print(
@@ -935,9 +1470,9 @@ def _resolve_skeleton_modes(
     args: argparse.Namespace,
     cfg: CtxpackConfig,
 ) -> tuple[bool, bool]:
-    if args.skeleton is True:
+    if getattr(args, "skeleton", None) is True:
         return True, False
-    if args.auto_skeleton is True:
+    if getattr(args, "auto_skeleton", None) is True:
         return False, True
     return bool(cfg.skeleton), bool(cfg.auto_skeleton)
 
@@ -957,6 +1492,8 @@ def _cmd_bundle(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int
     cli_focus = tuple(args.focus or ())
     focus_targets = cli_focus if cli_focus else cfg.focus
     hops = args.hops if args.hops is not None else (cfg.hops if cfg.hops is not None else 2)
+    j_limits = _resolve_bundle_json_limits(args, cfg)
+    scan_opts = _resolve_scan_options(args, cfg)
 
     pack_opts = PackOptions(
         budget=budget,
@@ -964,7 +1501,7 @@ def _cmd_bundle(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int
         auto_skeleton=auto_skel,
         output_format=fmt,
         redact=redact,
-        scan_options=_resolve_scan_options(args, cfg),
+        scan_options=scan_opts,
         smart_rank=smart_rank,
         kv_cache_order=kv_cache,
         include_repo_map=repo_map,
@@ -972,8 +1509,33 @@ def _cmd_bundle(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int
         focus_hops=hops,
         focus_direction=args.direction,
         restrict_to_focus=False,
+        json_limits=j_limits,
     )
-    result = pack_repository(target, pack_opts)
+
+    extra_urls = tuple(args.include_url or ())
+    if extra_urls:
+        files = scan_repository(target, scan_opts)
+        fetch_limits = _resolve_fetch_limits(args, cfg)
+        headers = parse_header_specs(args.header) if args.header else None
+        for u in extra_urls:
+            fetched = fetch_url_context(
+                u,
+                limits=fetch_limits,
+                headers=headers,
+                compact_json=True,
+                redact=redact,
+            )
+            files.append(fetched.to_scanned_file())
+        if smart_rank and target.is_dir():
+            hotspots = compute_git_hotspots(target)
+            if hotspots:
+                pack_opts = replace(pack_opts, git_hotspots=hotspots)
+        root_name = target.name or str(target)
+        result = pack_files(files, root_name=root_name, options=pack_opts)
+    else:
+        result = pack_repository(target, pack_opts)
+
+    final_output = _maybe_wrap_envelope(result, args)
     summary = (
         f"{len(result.entries)} files: "
         f"{result.full_count} full, {result.skeleton_count} skeleton, "
@@ -981,7 +1543,7 @@ def _cmd_bundle(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int
         f"~{result.total_tokens:,} tokens | "
         f"{result.redaction_count} redactions"
     )
-    _write_or_print(result.rendered, args.output, stdout, stderr, summary)
+    _write_or_print(final_output, args.output, stdout, stderr, summary)
     return 0
 
 
@@ -995,7 +1557,6 @@ def _cmd_slice(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     else:
         root_dir = Path(".").resolve()
 
-    # Normalize target paths if given as paths inside root_dir
     norm_targets: list[str] = []
     for t in raw_targets:
         tp = Path(t)
@@ -1067,15 +1628,17 @@ def _cmd_slice(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
         focus_hops=hops,
         focus_direction=direction,
         restrict_to_focus=True,
+        json_limits=cfg.json_limits,
     )
     result = pack_repository(root_dir, pack_opts)
+    final_output = _maybe_wrap_envelope(result, args)
     summary = (
         f"sliced {len(result.entries)} files: "
         f"{result.full_count} full, {result.skeleton_count} skeleton | "
         f"~{result.total_tokens:,} tokens | "
         f"{result.redaction_count} redactions"
     )
-    _write_or_print(result.rendered, args.output, stdout, stderr, summary)
+    _write_or_print(final_output, args.output, stdout, stderr, summary)
     return 0
 
 
@@ -1417,6 +1980,265 @@ def _cmd_audit_secrets(args: argparse.Namespace, stdout: TextIO) -> int:
     return 1
 
 
+def _cmd_json(
+    args: argparse.Namespace,
+    stdout: TextIO,
+    stderr: TextIO,
+    stdin: TextIO,
+) -> int:
+    start_dir = (
+        Path(args.json_file).resolve().parent
+        if (args.json_file and args.json_file != "-" and Path(args.json_file).exists())
+        else Path(".").resolve()
+    )
+    cfg = _resolve_cfg(start_dir, args)
+    base_jl = cfg.json_limits if cfg.json_limits is not None else JsonLimits()
+
+    jl_kw: dict[str, Any] = {}
+    if args.max_bytes is not None:
+        jl_kw["max_bytes"] = parse_token_spec(args.max_bytes)
+    if args.max_depth is not None:
+        if args.max_depth <= 0:
+            raise ValueError("--max-depth must be >= 1")
+        jl_kw["max_depth"] = args.max_depth
+    if args.max_nodes is not None:
+        if args.max_nodes <= 0:
+            raise ValueError("--max-nodes must be >= 1")
+        jl_kw["max_total_nodes"] = args.max_nodes
+    if args.max_items is not None:
+        if args.max_items <= 0:
+            raise ValueError("--max-items must be >= 1")
+        jl_kw["max_array_items"] = args.max_items
+    if args.max_keys is not None:
+        if args.max_keys <= 0:
+            raise ValueError("--max-keys must be >= 1")
+        jl_kw["max_keys_per_object"] = args.max_keys
+    if args.max_str is not None:
+        if args.max_str < 8:
+            raise ValueError("--max-str must be >= 8")
+        jl_kw["max_string_chars"] = args.max_str
+    if args.no_collapse_vectors:
+        jl_kw["collapse_numeric_vectors"] = False
+
+    eff_limits = replace(base_jl, **jl_kw) if jl_kw else base_jl
+    budget = parse_token_spec(args.budget) if args.budget is not None else None
+    redact = _resolve_redact(args, cfg)
+
+    is_jsonl = bool(args.jsonl)
+    if args.json_file and args.json_file != "-":
+        jf_path = Path(args.json_file)
+        if not jf_path.is_file():
+            raise FileNotFoundError(f"JSON file does not exist: {args.json_file}")
+        if jf_path.name.lower().endswith((".jsonl", ".ndjson")):
+            is_jsonl = True
+        file_size = jf_path.stat().st_size
+        if file_size > eff_limits.max_bytes:
+            raise JsonLimitExceededError("max_bytes", eff_limits.max_bytes, file_size)
+        raw_text = jf_path.read_text(encoding="utf-8-sig")
+    elif args.stdin or args.json_file == "-" or not getattr(stdin, "isatty", lambda: True)():
+        # Read bounded prefix (+1 char) so multi-GB piped inputs fail fast without RAM exhaustion
+        raw_text = stdin.read(eff_limits.max_bytes + 2)
+    else:
+        raise ValueError("Provide a JSON file (`ctxpack json data.json`) or pass `--stdin`")
+
+    res = compact_json_text(
+        raw_text,
+        limits=eff_limits,
+        token_budget=budget,
+        is_jsonl=is_jsonl,
+        redact=redact,
+        indent=None if args.compact else 2,
+    )
+
+    if args.report_stats:
+        report_obj = {
+            "valid_json": res.valid_json,
+            "is_jsonl": res.is_jsonl,
+            "saved_tokens": res.saved_tokens,
+            "compression_ratio": round(res.compression_ratio, 4),
+            "stats": res.stats.to_dict(),
+            "compacted": res.content,
+        }
+        rendered = json.dumps(report_obj, indent=2) + "\n"
+    else:
+        rendered = res.content if res.content.endswith("\n") else (res.content + "\n")
+
+    summary = (
+        f"{res.stats.original_tokens:,} -> {res.stats.compacted_tokens:,} tokens "
+        f"({res.compression_ratio * 100:.1f}% saved) | "
+        f"depth={res.stats.observed_depth} | "
+        f"{res.stats.redaction_count} redactions"
+    )
+    _write_or_print(rendered, args.output, stdout, stderr, summary)
+    return 0
+
+
+def _cmd_query(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
+    target = Path(args.path).resolve()
+    cfg = _resolve_cfg(target, args)
+    scan_opts = _resolve_scan_options(args, cfg)
+    files = scan_repository(target, scan_opts)
+    root_name = target.name or str(target)
+
+    if args.list_only:
+        hits = rank_files_for_query(args.query, files)
+        top = max(1, int(args.top))
+        if args.as_json:
+            payload = {
+                "query": args.query,
+                "root": root_name,
+                "total_files": len(files),
+                "hits": [
+                    {
+                        "path": h.rel_path,
+                        "language": h.language,
+                        "score": h.score,
+                        "bm25_score": h.bm25_score,
+                        "graph_boost": h.graph_boost,
+                        "matched_terms": list(h.matched_terms),
+                        "matched_symbols": list(h.matched_symbols),
+                    }
+                    for h in hits[:top]
+                ],
+            }
+            stdout.write(json.dumps(payload, indent=2) + "\n")
+        else:
+            stdout.write(render_relevance_leaderboard(args.query, hits, max_items=top))
+        return 0
+
+    budget = _resolve_effective_budget(args, cfg, default_budget=64_000)
+    assert budget is not None
+    fmt: BundleFormat = "json" if args.as_json else _resolve_output_format(args, cfg)
+    redact = _resolve_redact(args, cfg)
+
+    auto_skel = not bool(args.no_auto_skeleton)
+    if args.skeleton is True:
+        auto_skel = True
+    kv_cache = True if args.kv_cache is True else bool(cfg.kv_cache)
+    include_map = not bool(args.no_repo_map)
+    if args.repo_map is True:
+        include_map = True
+
+    result, _hits = pack_query_context(
+        args.query,
+        files,
+        root_name=root_name,
+        budget=budget,
+        auto_skeleton=auto_skel,
+        kv_cache_order=kv_cache,
+        include_repo_map=include_map,
+        redact=redact,
+        output_format=fmt,
+    )
+    final_output = _maybe_wrap_envelope(result, args)
+    summary = (
+        f"query '{args.query}': {len(result.entries)} files "
+        f"({result.full_count} full, {result.skeleton_count} skeleton) | "
+        f"~{result.total_tokens:,} / {budget:,} tokens | "
+        f"{result.redaction_count} redactions"
+    )
+    _write_or_print(final_output, args.output, stdout, stderr, summary)
+    return 0
+
+
+def _cmd_fetch(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
+    cfg = _resolve_cfg(Path("."), args)
+    budget = _resolve_effective_budget(args, cfg)
+    fmt = _resolve_output_format(args, cfg)
+    redact = _resolve_redact(args, cfg)
+    fetch_limits = _resolve_fetch_limits(args, cfg)
+    headers = parse_header_specs(args.header) if args.header else None
+
+    result = pack_urls(
+        args.urls,
+        budget=budget,
+        limits=fetch_limits,
+        headers=headers,
+        auto_skeleton=not bool(args.no_auto_skeleton),
+        redact=redact,
+        output_format=fmt,
+    )
+    final_output = _maybe_wrap_envelope(result, args)
+    summary = (
+        f"fetched {len(result.entries)} URL(s) | "
+        f"~{result.total_tokens:,} tokens | "
+        f"{result.redaction_count} redactions"
+    )
+    _write_or_print(final_output, args.output, stdout, stderr, summary)
+    return 0
+
+
+def _cmd_serve(args: argparse.Namespace, stderr: TextIO) -> int:
+    eff_root_str = args.root if args.root is not None else (args.path if args.path is not None else ".")
+    target = Path(eff_root_str).resolve()
+    if not target.exists():
+        raise FileNotFoundError(f"Path does not exist: {eff_root_str}")
+
+    cfg = _resolve_cfg(target, args)
+    hcfg = cfg.http
+
+    host = args.host or (hcfg.host if hcfg and hcfg.host else "127.0.0.1")
+    port = (
+        args.port
+        if args.port is not None
+        else (hcfg.port if (hcfg and hcfg.port is not None) else 8765)
+    )
+
+    lim_kw: dict[str, Any] = {}
+    if hcfg is not None:
+        if hcfg.max_request_body_bytes is not None:
+            lim_kw["max_request_body_bytes"] = hcfg.max_request_body_bytes
+        if hcfg.max_json_depth is not None:
+            lim_kw["max_json_depth"] = hcfg.max_json_depth
+        if hcfg.max_json_keys is not None:
+            lim_kw["max_json_keys"] = hcfg.max_json_keys
+        if hcfg.max_json_array_items is not None:
+            lim_kw["max_json_array_items"] = hcfg.max_json_array_items
+        if hcfg.rate_limit_per_minute is not None:
+            lim_kw["rate_limit_per_minute"] = hcfg.rate_limit_per_minute
+        if hcfg.rate_limit_burst is not None:
+            lim_kw["rate_limit_burst"] = hcfg.rate_limit_burst
+
+    if args.max_body_bytes is not None:
+        lim_kw["max_request_body_bytes"] = parse_token_spec(args.max_body_bytes)
+    if args.max_json_depth is not None:
+        lim_kw["max_json_depth"] = args.max_json_depth
+    if args.max_json_keys is not None:
+        lim_kw["max_json_keys"] = args.max_json_keys
+    if args.max_json_items is not None:
+        lim_kw["max_json_array_items"] = args.max_json_items
+    if args.rate_limit is not None:
+        lim_kw["rate_limit_per_minute"] = args.rate_limit
+    if args.rate_burst is not None:
+        lim_kw["rate_limit_burst"] = args.rate_burst
+
+    srv_limits = replace(HttpServerLimits(), **lim_kw) if lim_kw else HttpServerLimits()
+
+    cli_cors = tuple(args.cors_origin or ())
+    cors = cli_cors if cli_cors else (hcfg.cors_origins if hcfg else ())
+
+    docs_dir: Path | None = None
+    if args.docs_dir is not None:
+        docs_dir = Path(args.docs_dir).resolve()
+    else:
+        for cand_docs in (target / "docs", Path(__file__).resolve().parents[2] / "docs"):
+            if (cand_docs / "index.html").is_file():
+                docs_dir = cand_docs
+                break
+
+    return run_http_server(
+        target,
+        host=host,
+        port=port,
+        limits=srv_limits,
+        auth_token=args.auth_token,
+        cors_origins=cors,
+        docs_dir=docs_dir,
+        quiet=bool(args.quiet),
+        stderr=stderr,
+    )
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -1456,6 +2278,14 @@ def main(
             return _cmd_mcp(args)
         if args.command == "audit-secrets":
             return _cmd_audit_secrets(args, out)
+        if args.command == "json":
+            return _cmd_json(args, out, err, inp)
+        if args.command == "query":
+            return _cmd_query(args, out, err)
+        if args.command == "fetch":
+            return _cmd_fetch(args, out, err)
+        if args.command == "serve":
+            return _cmd_serve(args, err)
     except BrokenPipeError:
         return 0
     except (FileNotFoundError, ValueError) as exc:
