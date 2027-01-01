@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ctxpack"
-version = "0.1.0"
-description = "Zero-dependency codebase context packer with AST signature skeletonization, token-budget fitting, and automatic secret redaction"
+version = "1.0.0"
+description = "Zero-dependency context window engineering suite: AST signature skeletonizer, PageRank blast-radius slicer, surgical git diff & stack-trace packers, KV-cache window optimizer, MCP server, and interactive treemap studio"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -15,14 +15,17 @@ authors = [
 keywords = [
     "llm",
     "context-engineering",
+    "mcp",
+    "model-context-protocol",
     "tokenizer",
     "ast",
+    "pagerank",
     "secret-scanning",
     "code-analysis",
     "cli",
 ]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Environment :: Console",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
@@ -41,6 +44,7 @@ dependencies = []
 
 [project.urls]
 Homepage = "https://github.com/RoyceKB0/ctxpack"
+Documentation = "https://roycekb0.github.io/ctxpack/"
 Repository = "https://github.com/RoyceKB0/ctxpack"
 Issues = "https://github.com/RoyceKB0/ctxpack/issues"
 

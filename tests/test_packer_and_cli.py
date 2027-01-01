@@ -248,7 +248,18 @@ class PackerAndCliTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(ver.returncode, 0)
-        self.assertIn("ctxpack 0.1.0", ver.stdout)
+        self.assertIn("ctxpack 1.0.0", ver.stdout)
+
+        cli_direct = subprocess.run(
+            [sys.executable, "-W", "error", "-m", "ctxpack.cli", "--version"],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(cli_direct.returncode, 0)
+        self.assertEqual(cli_direct.stderr, "")
+        self.assertIn("ctxpack 1.0.0", cli_direct.stdout)
 
         hlp = subprocess.run(
             [sys.executable, "-m", "ctxpack", "--help"],
@@ -258,7 +269,295 @@ class PackerAndCliTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(hlp.returncode, 0)
-        self.assertIn("audit-secrets", hlp.stdout)
+        for subcmd in (
+            "tree",
+            "bundle",
+            "slice",
+            "diff",
+            "trace",
+            "split",
+            "graph",
+            "models",
+            "mcp",
+            "audit-secrets",
+        ):
+            self.assertIn(subcmd, hlp.stdout)
+
+    def test_smart_rank_kv_cache_and_repo_map_bundle_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "README.md").write_text("# Engine\n\nOverview.\n", encoding="utf-8")
+            (root / "pyproject.toml").write_text('[project]\nname = "eng"\n', encoding="utf-8")
+            (root / "src").mkdir()
+            (root / "src" / "core.py").write_text(
+                _build_verbose_python_module("CoreHub", 4), encoding="utf-8"
+            )
+            (root / "src" / "service.py").write_text(
+                "from core import CoreHub\n\n" + _build_verbose_python_module("Service", 4),
+                encoding="utf-8",
+            )
+            (root / "tests").mkdir()
+            (root / "tests" / "test_service.py").write_text(
+                "from service import Service\n\n" + _build_verbose_python_module("ServiceTests", 4),
+                encoding="utf-8",
+            )
+
+            res = pack_repository(
+                root,
+                PackOptions(
+                    budget=1200,
+                    auto_skeleton=True,
+                    smart_rank=True,
+                    kv_cache_order=True,
+                    include_repo_map=True,
+                ),
+            )
+            self.assertLessEqual(res.total_tokens, 1200)
+            self.assertTrue(res.repo_map)
+            self.assertIn("## Repository Map", res.rendered)
+
+            # KV-cache order puts Tier 0 static docs/manifests before Tier 1 skeletons before Tier 2 full code
+            paths = [e.rel_path for e in res.entries]
+            self.assertIn("README.md", paths[:3])
+
+            xml_res = pack_repository(
+                root,
+                PackOptions(output_format="xml", include_repo_map=True, smart_rank=True),
+            )
+            xml_root = ET.fromstring(xml_res.rendered)
+            self.assertIsNotNone(xml_root.find("repository_map"))
+
+            json_res = pack_repository(
+                root,
+                PackOptions(output_format="json", include_repo_map=True),
+            )
+            parsed_json = json.loads(json_res.rendered)
+            self.assertIn("repository_map", parsed_json)
+
+    def test_focus_targets_and_cli_slice_subcommand(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src" / "db.py").write_text("class Db:\n    pass\n", encoding="utf-8")
+            (root / "src" / "repo.py").write_text(
+                "from db import Db\n\nclass Repo:\n    pass\n", encoding="utf-8"
+            )
+            (root / "src" / "unrelated.py").write_text(
+                "class Unrelated:\n    pass\n", encoding="utf-8"
+            )
+
+            out_list = io.StringIO()
+            rc_list = main(
+                ["slice", "repo.py", "--root", str(root), "--hops", "1", "--list", "--json"],
+                stdout=out_list,
+            )
+            self.assertEqual(rc_list, 0)
+            list_payload = json.loads(out_list.getvalue())
+            sliced_paths = {e["path"] for e in list_payload["entries"]}
+            self.assertEqual(sliced_paths, {"src/repo.py", "src/db.py"})
+
+            out_bundle = io.StringIO()
+            rc_bundle = main(
+                [
+                    "slice",
+                    "repo.py",
+                    "--root",
+                    str(root),
+                    "--hops",
+                    "1",
+                    "--window",
+                    "32k",
+                    "--auto-skeleton",
+                    "--kv-cache",
+                ],
+                stdout=out_bundle,
+            )
+            self.assertEqual(rc_bundle, 0)
+            text = out_bundle.getvalue()
+            self.assertIn("## src/repo.py", text)
+            self.assertIn("## src/db.py", text)
+            self.assertNotIn("## src/unrelated.py", text)
+
+            err_bad = io.StringIO()
+            rc_bad = main(
+                ["slice", "does_not_exist.py", "--root", str(root)],
+                stdout=io.StringIO(),
+                stderr=err_bad,
+            )
+            self.assertEqual(rc_bad, 2)
+
+    def test_cli_bundle_with_ctxpack_toml_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".ctxpack.toml").write_text(
+                'window = "64k"\nauto_skeleton = true\nsmart_rank = true\n\n'
+                '[profiles.xml-compact]\nbudget = "2k"\nformat = "xml"\nkv_cache = true\n',
+                encoding="utf-8",
+            )
+            (root / "app.py").write_text(_build_verbose_python_module("App", 3), encoding="utf-8")
+
+            out = io.StringIO()
+            rc = main(["bundle", str(root), "--profile", "xml-compact"], stdout=out)
+            self.assertEqual(rc, 0)
+            xml_root = ET.fromstring(out.getvalue())
+            self.assertEqual(xml_root.attrib["budget"], "2000")
+
+    def test_cli_diff_subcommand_with_bom_patch_and_stdin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "calc.py").write_text(
+                "def add(a: int, b: int) -> int:\n    return a + b\n",
+                encoding="utf-8",
+            )
+            patch = (
+                "diff --git a/calc.py b/calc.py\n"
+                "--- a/calc.py\n"
+                "+++ b/calc.py\n"
+                "@@ -1,2 +1,2 @@\n"
+                " def add(a: int, b: int) -> int:\n"
+                "-    return a\n"
+                "+    return a + b\n"
+            )
+            patch_file = root / "change.patch"
+            patch_file.write_bytes(b"\xef\xbb\xbf" + patch.encode("utf-8"))
+
+            out_file = io.StringIO()
+            rc = main(
+                ["diff", str(root), "--patch-file", str(patch_file), "--budget", "4k"],
+                stdout=out_file,
+            )
+            self.assertEqual(rc, 0)
+            self.assertIn("calc.py", out_file.getvalue())
+            self.assertIn("def add(a: int, b: int) -> int:", out_file.getvalue())
+
+            out_stdin = io.StringIO()
+            rc_in = main(
+                ["diff", str(root), "--stdin", "--format", "json"],
+                stdout=out_stdin,
+                stdin=io.StringIO("\ufeff" + patch),
+            )
+            self.assertEqual(rc_in, 0)
+            parsed = json.loads(out_stdin.getvalue())
+            self.assertEqual(parsed["metadata"]["files_included"], 1)
+
+    def test_cli_trace_subcommand_with_bom_file_and_stdin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src" / "handler.py").write_text(
+                "def handle(x: int) -> int:\n    return 100 // x\n",
+                encoding="utf-8",
+            )
+            tb = (
+                "Traceback (most recent call last):\n"
+                '  File "/app/src/handler.py", line 2, in handle\n'
+                "    return 100 // x\n"
+                "ZeroDivisionError: integer division or modulo by zero\n"
+            )
+            tb_file = root / "crash.log"
+            tb_file.write_bytes(b"\xef\xbb\xbf" + tb.encode("utf-8"))
+
+            out = io.StringIO()
+            rc = main(
+                ["trace", str(tb_file), "--root", str(root), "--budget", "4k"],
+                stdout=out,
+            )
+            self.assertEqual(rc, 0)
+            self.assertIn("src/handler.py", out.getvalue())
+            self.assertIn(">>>", out.getvalue())
+
+            out_stdin = io.StringIO()
+            rc2 = main(
+                ["trace", "--stdin", "--root", str(root), "--format", "json"],
+                stdout=out_stdin,
+                stdin=io.StringIO("\ufeff" + tb),
+            )
+            self.assertEqual(rc2, 0)
+            parsed = json.loads(out_stdin.getvalue())
+            self.assertEqual(len(parsed["matched_files"]), 1)
+
+    def test_cli_split_graph_and_models_subcommands(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src" / "a.py").write_text(_build_verbose_python_module("Alpha", 4), encoding="utf-8")
+            (root / "src" / "b.py").write_text(
+                "from a import Alpha\n\n" + _build_verbose_python_module("Beta", 4),
+                encoding="utf-8",
+            )
+            chunks_dir = Path(tmp) / "chunks_out"
+
+            out_split = io.StringIO()
+            err_split = io.StringIO()
+            rc_split = main(
+                ["split", str(root), "--budget", "700", "--out-dir", str(chunks_dir), "--json"],
+                stdout=out_split,
+                stderr=err_split,
+            )
+            self.assertEqual(rc_split, 0)
+            split_json = json.loads(out_split.getvalue())
+            self.assertGreaterEqual(split_json["chunk_count"], 2)
+            self.assertEqual(len(list(chunks_dir.glob("part-*.md"))), split_json["chunk_count"])
+
+            for fmt_flag, expected in (
+                (["--mermaid"], "flowchart LR"),
+                (["--map"], "## Repository Map"),
+                (["--json"], '"edge_count"'),
+                ([], "PageRank"),
+            ):
+                out_g = io.StringIO()
+                self.assertEqual(main(["graph", str(root), *fmt_flag], stdout=out_g), 0)
+                self.assertIn(expected, out_g.getvalue())
+
+            out_m = io.StringIO()
+            self.assertEqual(main(["models", str(root), "--ascii"], stdout=out_m), 0)
+            self.assertIn("Context Window Fill-Gauge", out_m.getvalue())
+
+            out_mj = io.StringIO()
+            self.assertEqual(main(["models", "--tokens", "95k", "--json"], stdout=out_mj), 0)
+            mj = json.loads(out_mj.getvalue())
+            self.assertEqual(mj["repo_tokens"], 95000)
+
+    def test_cli_mcp_subprocess_stdio_roundtrip(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(repo_root / "src")
+
+        req_lines = "\n".join(
+            [
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2024-11-05",
+                            "capabilities": {},
+                            "clientInfo": {"name": "test", "version": "1.0.0"},
+                        },
+                    }
+                ),
+                json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+            ]
+        ) + "\n"
+
+        proc = subprocess.run(
+            [sys.executable, "-W", "error", "-m", "ctxpack", "mcp", "--root", str(repo_root)],
+            input=req_lines,
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stderr, "")
+        resp_lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+        self.assertEqual(len(resp_lines), 2)
+        init_resp = json.loads(resp_lines[0])
+        tools_resp = json.loads(resp_lines[1])
+        self.assertEqual(init_resp["result"]["serverInfo"]["version"], "1.0.0")
+        self.assertEqual(len(tools_resp["result"]["tools"]), 5)
 
 
 if __name__ == "__main__":

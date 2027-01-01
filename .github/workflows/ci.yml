@@ -33,14 +33,20 @@ jobs:
           python -m pip install --upgrade pip setuptools
           python -m pip install -e .
 
-      - name: Run unit test suite
-        run: PYTHONPATH=src python -m unittest discover -s tests -v
+      - name: Run full unit test suite
+        run: PYTHONPATH=src python -W error -m unittest discover -s tests -v
 
-      - name: Run CLI smoke tests
+      - name: Run CLI & MCP v1.0.0 smoke tests
         run: |
           ctxpack --version
           ctxpack tree . --top 10
           ctxpack tree . --json > /tmp/ctxpack-tree.json
-          ctxpack bundle . --budget 4000 --auto-skeleton -o /tmp/ctxpack-bundle.md
-          ctxpack bundle . --budget 4000 --auto-skeleton --format xml -o /tmp/ctxpack-bundle.xml
+          ctxpack models . --ascii
+          ctxpack graph . --format mermaid -o /tmp/ctxpack-graph.mmd
+          ctxpack bundle . --window 64k --auto-skeleton --smart-rank --kv-cache --repo-map -o /tmp/ctxpack-bundle.md
+          ctxpack bundle . --budget 12k --auto-skeleton --format xml -o /tmp/ctxpack-bundle.xml
+          ctxpack slice src/ctxpack/packer.py --hops 1 --window 32k --auto-skeleton -o /tmp/ctxpack-slice.md
+          ctxpack split . --budget 24k --out-dir /tmp/ctxpack-chunks
+          printf 'Traceback (most recent call last):\n  File "src/ctxpack/packer.py", line 120, in pack_files\n    raise ValueError("demo")\nValueError: demo\n' | ctxpack trace --stdin --budget 8k -o /tmp/ctxpack-trace.md
+          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci","version":"1.0.0"}}}\n' | ctxpack mcp --root . > /tmp/ctxpack-mcp.json
           ctxpack audit-secrets .
