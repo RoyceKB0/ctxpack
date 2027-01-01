@@ -6,13 +6,17 @@ import json
 import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Literal, Mapping, Sequence
+from typing import TYPE_CHECKING, Literal, Mapping, Sequence
 from xml.sax.saxutils import escape as xml_escape, quoteattr as xml_quoteattr
 
 from ctxpack.redactor import redact_secrets
 from ctxpack.scanner import ScanOptions, ScannedFile, scan_repository
 from ctxpack.skeleton import skeletonize, supports_skeleton
 from ctxpack.tokenizer import estimate_file_tokens, estimate_tokens
+
+if TYPE_CHECKING:
+    from ctxpack.data_compact import DataLimits
+    from ctxpack.json_limits import JsonLimits
 
 BundleFormat = Literal["markdown", "xml", "json"]
 EntryMode = Literal["full", "skeleton"]
@@ -87,6 +91,9 @@ _FENCE_TAG_BY_LANGUAGE: dict[str, str] = {
     "Markdown": "markdown",
     "reStructuredText": "rst",
     "JSON": "json",
+    "JSONL": "json",
+    "CSV": "csv",
+    "TSV": "tsv",
     "YAML": "yaml",
     "TOML": "toml",
     "INI": "ini",
@@ -124,6 +131,8 @@ class PackOptions:
     focus_direction: FocusDirection = "both"
     restrict_to_focus: bool = False
     git_hotspots: Mapping[str, float] | None = None
+    json_limits: JsonLimits | None = None
+    data_limits: DataLimits | None = None
 
 
 @dataclass(slots=True)
@@ -559,7 +568,13 @@ def pack_files(
         skel_tok = full_tok
 
         if need_skel and supports_skeleton(f.language):
-            sk = skeletonize(clean_text, file_path=f.rel_path, language=f.language)
+            sk = skeletonize(
+                clean_text,
+                file_path=f.rel_path,
+                language=f.language,
+                json_limits=opts.json_limits,
+                data_limits=opts.data_limits,
+            )
             if sk.supported and sk.skeleton_tokens < full_tok:
                 can_skel = True
                 skel_text = sk.content

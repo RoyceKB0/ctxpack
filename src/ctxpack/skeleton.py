@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import ast
 import copy
+import json
 import re
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from ctxpack.scanner import detect_language
 from ctxpack.tokenizer import estimate_file_tokens
+
+if TYPE_CHECKING:
+    from ctxpack.data_compact import DataLimits
+    from ctxpack.json_limits import JsonLimits
 
 BRACE_LANGUAGES: frozenset[str] = frozenset(
     {
@@ -25,7 +31,13 @@ BRACE_LANGUAGES: frozenset[str] = frozenset(
     }
 )
 
-SUPPORTED_SKELETON_LANGUAGES: frozenset[str] = frozenset({"Python"} | BRACE_LANGUAGES)
+DATA_COMPACT_LANGUAGES: frozenset[str] = frozenset(
+    {"JSON", "JSONL", "CSV", "TSV", "SQL", "YAML"}
+)
+
+SUPPORTED_SKELETON_LANGUAGES: frozenset[str] = frozenset(
+    {"Python"} | BRACE_LANGUAGES | DATA_COMPACT_LANGUAGES
+)
 
 
 @dataclass(slots=True)
@@ -841,13 +853,51 @@ def _skeletonize_brace_language(source: str, language: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _compact_json_for_skeleton(
+    source: str,
+    *,
+    file_path: str,
+    lang: str,
+    json_limits: JsonLimits | None,
+) -> str:
+    from ctxpack.json_limits import JsonLimitExceededError, compact_json_text
+
+    is_jsonl = (lang == "JSONL") or file_path.lower().endswith((".jsonl", ".ndjson"))
+    try:
+        res = compact_json_text(
+            source,
+            limits=json_limits,
+            is_jsonl=is_jsonl,
+            redact=False,
+        )
+        return res.content
+    except JsonLimitExceededError as exc:
+        if exc.limit_kind == "invalid_json":
+            return source
+        return (
+            json.dumps(
+                {
+                    "__ctxpack_json_limit_exceeded__": {
+                        "kind": exc.limit_kind,
+                        "limit": exc.limit_value,
+                        "actual": exc.actual_value,
+                    }
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+
+
 def skeletonize(
     source: str,
     *,
     file_path: str = "",
     language: str | None = None,
+    json_limits: JsonLimits | None = None,
+    data_limits: DataLimits | None = None,
 ) -> SkeletonResult:
-    """Extract structural signature skeleton for source and report token savings."""
+    """Extract structural signature or schema-compacted skeleton and report token savings."""
     lang = language or (detect_language(file_path) if file_path else "Python")
     orig_tokens = estimate_file_tokens(file_path or "source", source, lang)
 
@@ -862,6 +912,20 @@ def skeletonize(
 
     if lang == "Python":
         skel_text = _skeletonize_python(source)
+    elif lang in ("JSON", "JSONL"):
+        skel_text = _compact_json_for_skeleton(
+            source, file_path=file_path, lang=lang, json_limits=json_limits
+        )
+    elif lang in ("CSV", "TSV", "SQL", "YAML"):
+        from ctxpack.data_compact import compact_structured_data
+
+        skel_text = compact_structured_data(
+            source,
+            file_path=file_path,
+            language=lang,
+            limits=data_limits,
+            redact=False,
+        ).content
     else:
         skel_text = _skeletonize_brace_language(source, lang)
 

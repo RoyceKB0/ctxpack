@@ -225,6 +225,61 @@ hops = 4
             with self.assertRaises(ConfigError):
                 parse_toml_text("not_an_assignment\n", force_fallback=use_fb)
 
+    def test_json_limits_and_http_tables_and_profile_overrides(self) -> None:
+        toml_src = """
+window = "128k"
+
+[json_limits]
+max_bytes = "4m"
+max_depth = 20
+max_items = 8
+max_keys = 60
+max_str = 250
+collapse_numeric_vectors = true
+
+[http]
+host = "127.0.0.1"
+port = 9090
+max_body_bytes = "2m"
+rate_limit = 180
+timeout = 12.5
+allow_private_net = false
+cors_origins = ["http://localhost:3000"]
+
+[profiles.strict.json_limits]
+max_depth = 10
+max_items = 4
+"""
+        base = load_config_from_text(toml_src)
+        self.assertIsNotNone(base.json_limits)
+        assert base.json_limits is not None
+        self.assertEqual(base.json_limits.max_bytes, 4_000_000)
+        self.assertEqual(base.json_limits.max_depth, 20)
+        self.assertEqual(base.json_limits.max_array_items, 8)
+        self.assertEqual(base.json_limits.max_keys_per_object, 60)
+        self.assertEqual(base.json_limits.max_string_chars, 250)
+
+        self.assertIsNotNone(base.http)
+        assert base.http is not None
+        self.assertEqual(base.http.host, "127.0.0.1")
+        self.assertEqual(base.http.port, 9090)
+        self.assertEqual(base.http.max_request_body_bytes, 2_000_000)
+        self.assertEqual(base.http.rate_limit_per_minute, 180)
+        self.assertAlmostEqual(base.http.timeout_sec or 0.0, 12.5)
+        self.assertFalse(base.http.allow_private_net)
+        self.assertEqual(base.http.cors_origins, ("http://localhost:3000",))
+
+        strict = load_config_from_text(toml_src, profile="strict")
+        assert strict.json_limits is not None
+        self.assertEqual(strict.json_limits.max_depth, 10)
+        self.assertEqual(strict.json_limits.max_array_items, 4)
+        self.assertEqual(strict.json_limits.max_bytes, 4_000_000)
+
+        with self.assertRaises(ConfigError):
+            load_config_from_text("[json_limits]\nunknown_limit = 5\n")
+        with self.assertRaises(ConfigError):
+            load_config_from_text("[http]\nport = 99999\n")
+
 
 if __name__ == "__main__":
     unittest.main()

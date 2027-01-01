@@ -7,6 +7,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, Mapping
 
+from ctxpack.json_limits import JsonLimits
+
 try:
     import tomllib as _stdlib_tomllib
 except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback path
@@ -43,12 +45,71 @@ _KNOWN_CONFIG_KEYS: frozenset[str] = frozenset(
         "hops",
         "focus_hops",
         "top",
+        "json_limits",
+        "http",
+    }
+)
+
+_KNOWN_JSON_LIMIT_KEYS: frozenset[str] = frozenset(
+    {
+        "max_bytes",
+        "max_depth",
+        "max_total_nodes",
+        "max_keys_per_object",
+        "max_keys",
+        "max_array_items",
+        "max_items",
+        "max_string_chars",
+        "max_str",
+        "collapse_numeric_vectors",
+        "vector_min_len",
+        "max_jsonl_records",
+    }
+)
+
+_KNOWN_HTTP_KEYS: frozenset[str] = frozenset(
+    {
+        "host",
+        "port",
+        "max_request_body_bytes",
+        "max_body_bytes",
+        "max_json_depth",
+        "max_json_keys",
+        "max_json_array_items",
+        "rate_limit_per_minute",
+        "rate_limit",
+        "rate_limit_burst",
+        "max_response_bytes",
+        "timeout_sec",
+        "timeout",
+        "max_redirects",
+        "allow_private_net",
+        "cors_origins",
     }
 )
 
 
 class ConfigError(ValueError):
     """Raised when a ctxpack TOML configuration file or profile is invalid."""
+
+
+@dataclass(slots=True, frozen=True)
+class HttpConfig:
+    """Optional `[http]` configuration settings for `ctxpack serve` and `ctxpack fetch`."""
+
+    host: str | None = None
+    port: int | None = None
+    max_request_body_bytes: int | None = None
+    max_json_depth: int | None = None
+    max_json_keys: int | None = None
+    max_json_array_items: int | None = None
+    rate_limit_per_minute: int | None = None
+    rate_limit_burst: int | None = None
+    max_response_bytes: int | None = None
+    timeout_sec: float | None = None
+    max_redirects: int | None = None
+    allow_private_net: bool | None = None
+    cors_origins: tuple[str, ...] = ()
 
 
 @dataclass(slots=True, frozen=True)
@@ -76,6 +137,8 @@ class CtxpackConfig:
     source_path: Path | None = None
     active_profile: str | None = None
     available_profiles: tuple[str, ...] = ()
+    json_limits: JsonLimits | None = None
+    http: HttpConfig | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -589,10 +652,143 @@ def _apply_section_mapping(base: CtxpackConfig, section: Mapping[str, Any]) -> C
     if "top" in section:
         updates["top"] = _expect_int(section["top"], "top", min_value=1)
 
+    if "json_limits" in section:
+        raw_jl = section["json_limits"]
+        if not isinstance(raw_jl, Mapping):
+            raise ConfigError("Configuration section 'json_limits' must be a TOML table")
+        updates["json_limits"] = _parse_json_limits_table(base.json_limits, raw_jl)
+
+    if "http" in section:
+        raw_http = section["http"]
+        if not isinstance(raw_http, Mapping):
+            raise ConfigError("Configuration section 'http' must be a TOML table")
+        updates["http"] = _parse_http_table(base.http, raw_http)
+
     merged = replace(base, **updates)
     if merged.skeleton is True and merged.auto_skeleton is True:
         raise ConfigError("Cannot set both 'skeleton = true' and 'auto_skeleton = true'")
     return merged
+
+
+def _parse_size_or_int(val: Any, key: str, *, min_value: int = 1) -> int:
+    if isinstance(val, bool):
+        raise ConfigError(f"Configuration key {key!r} must be an integer or byte/token shorthand")
+    if isinstance(val, int):
+        if val < min_value:
+            raise ConfigError(f"Configuration key {key!r} must be >= {min_value}, got {val}")
+        return val
+    if isinstance(val, str):
+        from ctxpack.models import parse_token_spec
+
+        try:
+            parsed = parse_token_spec(val)
+        except ValueError as exc:
+            raise ConfigError(f"Invalid shorthand for {key!r}: {exc}") from exc
+        if parsed < min_value:
+            raise ConfigError(f"Configuration key {key!r} must be >= {min_value}, got {parsed}")
+        return parsed
+    raise ConfigError(f"Configuration key {key!r} must be an integer, got {type(val).__name__}")
+
+
+def _parse_json_limits_table(
+    existing: JsonLimits | None,
+    tbl: Mapping[str, Any],
+) -> JsonLimits:
+    unknown = set(tbl.keys()) - _KNOWN_JSON_LIMIT_KEYS
+    if unknown:
+        raise ConfigError(
+            f"Unknown key(s) in [json_limits]: {', '.join(sorted(unknown))}"
+        )
+    cur = existing if existing is not None else JsonLimits()
+    kw: dict[str, Any] = {}
+    if "max_bytes" in tbl:
+        kw["max_bytes"] = _parse_size_or_int(tbl["max_bytes"], "json_limits.max_bytes", min_value=64)
+    if "max_depth" in tbl:
+        kw["max_depth"] = _expect_int(tbl["max_depth"], "json_limits.max_depth", min_value=1)
+    if "max_total_nodes" in tbl:
+        kw["max_total_nodes"] = _parse_size_or_int(
+            tbl["max_total_nodes"], "json_limits.max_total_nodes", min_value=1
+        )
+    if "max_keys_per_object" in tbl or "max_keys" in tbl:
+        k_key = "max_keys_per_object" if "max_keys_per_object" in tbl else "max_keys"
+        kw["max_keys_per_object"] = _expect_int(tbl[k_key], f"json_limits.{k_key}", min_value=1)
+    if "max_array_items" in tbl or "max_items" in tbl:
+        i_key = "max_array_items" if "max_array_items" in tbl else "max_items"
+        kw["max_array_items"] = _expect_int(tbl[i_key], f"json_limits.{i_key}", min_value=1)
+    if "max_string_chars" in tbl or "max_str" in tbl:
+        s_key = "max_string_chars" if "max_string_chars" in tbl else "max_str"
+        kw["max_string_chars"] = _expect_int(tbl[s_key], f"json_limits.{s_key}", min_value=8)
+    if "collapse_numeric_vectors" in tbl:
+        kw["collapse_numeric_vectors"] = _expect_bool(
+            tbl["collapse_numeric_vectors"], "json_limits.collapse_numeric_vectors"
+        )
+    if "vector_min_len" in tbl:
+        kw["vector_min_len"] = _expect_int(
+            tbl["vector_min_len"], "json_limits.vector_min_len", min_value=4
+        )
+    if "max_jsonl_records" in tbl:
+        kw["max_jsonl_records"] = _expect_int(
+            tbl["max_jsonl_records"], "json_limits.max_jsonl_records", min_value=1
+        )
+    return replace(cur, **kw)
+
+
+def _parse_http_table(
+    existing: HttpConfig | None,
+    tbl: Mapping[str, Any],
+) -> HttpConfig:
+    unknown = set(tbl.keys()) - _KNOWN_HTTP_KEYS
+    if unknown:
+        raise ConfigError(f"Unknown key(s) in [http]: {', '.join(sorted(unknown))}")
+    cur = existing if existing is not None else HttpConfig()
+    kw: dict[str, Any] = {}
+    if "host" in tbl:
+        h = tbl["host"]
+        if not isinstance(h, str) or not h.strip():
+            raise ConfigError("Configuration key 'http.host' must be a non-empty string")
+        kw["host"] = h.strip()
+    if "port" in tbl:
+        p = _expect_int(tbl["port"], "http.port", min_value=0)
+        if p > 65535:
+            raise ConfigError(f"Configuration key 'http.port' must be <= 65535, got {p}")
+        kw["port"] = p
+    if "max_request_body_bytes" in tbl or "max_body_bytes" in tbl:
+        b_key = "max_request_body_bytes" if "max_request_body_bytes" in tbl else "max_body_bytes"
+        kw["max_request_body_bytes"] = _parse_size_or_int(tbl[b_key], f"http.{b_key}", min_value=64)
+    if "max_json_depth" in tbl:
+        kw["max_json_depth"] = _expect_int(tbl["max_json_depth"], "http.max_json_depth", min_value=1)
+    if "max_json_keys" in tbl:
+        kw["max_json_keys"] = _expect_int(tbl["max_json_keys"], "http.max_json_keys", min_value=1)
+    if "max_json_array_items" in tbl:
+        kw["max_json_array_items"] = _expect_int(
+            tbl["max_json_array_items"], "http.max_json_array_items", min_value=1
+        )
+    if "rate_limit_per_minute" in tbl or "rate_limit" in tbl:
+        r_key = "rate_limit_per_minute" if "rate_limit_per_minute" in tbl else "rate_limit"
+        kw["rate_limit_per_minute"] = _expect_int(tbl[r_key], f"http.{r_key}", min_value=1)
+    if "rate_limit_burst" in tbl:
+        kw["rate_limit_burst"] = _expect_int(
+            tbl["rate_limit_burst"], "http.rate_limit_burst", min_value=1
+        )
+    if "max_response_bytes" in tbl:
+        kw["max_response_bytes"] = _parse_size_or_int(
+            tbl["max_response_bytes"], "http.max_response_bytes", min_value=64
+        )
+    if "timeout_sec" in tbl or "timeout" in tbl:
+        t_key = "timeout_sec" if "timeout_sec" in tbl else "timeout"
+        tv = tbl[t_key]
+        if isinstance(tv, bool) or not isinstance(tv, (int, float)) or float(tv) <= 0.0:
+            raise ConfigError(f"Configuration key 'http.{t_key}' must be a positive number")
+        kw["timeout_sec"] = float(tv)
+    if "max_redirects" in tbl:
+        kw["max_redirects"] = _expect_int(tbl["max_redirects"], "http.max_redirects", min_value=0)
+    if "allow_private_net" in tbl:
+        kw["allow_private_net"] = _expect_bool(
+            tbl["allow_private_net"], "http.allow_private_net"
+        )
+    if "cors_origins" in tbl:
+        kw["cors_origins"] = _expect_str_tuple(tbl["cors_origins"], "http.cors_origins")
+    return replace(cur, **kw)
 
 
 def _extract_root_and_profiles(
