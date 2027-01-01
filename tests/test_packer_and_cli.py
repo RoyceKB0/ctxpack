@@ -1,0 +1,265 @@
+"""Tests for budget-fitting context packing, output formats, and CLI subcommands."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+from ctxpack.cli import main
+from ctxpack.packer import PackOptions, pack_repository
+
+
+def _build_verbose_python_module(class_name: str, method_count: int = 5) -> str:
+    lines = [
+        f'"""Module providing {class_name} services."""',
+        "",
+        "from __future__ import annotations",
+        "",
+        f"class {class_name}:",
+    ]
+    for idx in range(method_count):
+        lines.extend(
+            [
+                f"    def compute_step_{idx}(self, values: list[int], scale: int = {idx + 2}) -> int:",
+                f'        """Execute computation stage {idx} over numeric batch."""',
+                "        acc = 0",
+                "        for offset, item in enumerate(values):",
+                "            weighted = (item + offset) * scale",
+                "            if weighted % 2 == 0:",
+                "                acc += weighted // 2",
+                "            else:",
+                "                acc += weighted * 3 + 1",
+                "        return acc",
+                "",
+            ]
+        )
+    return "\n".join(lines)
+
+
+class PackerAndCliTests(unittest.TestCase):
+    def test_auto_skeleton_budget_fitting_keeps_entrypoints_full_and_degrades_rest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "README.md").write_text(
+                "# Demo Service\n\nPrimary service architecture overview.\n",
+                encoding="utf-8",
+            )
+            (root / "src").mkdir()
+            (root / "tests").mkdir()
+            (root / "src" / "cli.py").write_text(
+                '"""CLI entry point."""\n\ndef run(argv: list[str]) -> int:\n    return len(argv)\n',
+                encoding="utf-8",
+            )
+            (root / "src" / "worker_a.py").write_text(
+                _build_verbose_python_module("WorkerAlpha", method_count=6),
+                encoding="utf-8",
+            )
+            (root / "src" / "worker_b.py").write_text(
+                _build_verbose_python_module("WorkerBeta", method_count=6),
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_workers.py").write_text(
+                _build_verbose_python_module("WorkerTestSuite", method_count=6),
+                encoding="utf-8",
+            )
+
+            full_unbounded = pack_repository(root, PackOptions(budget=None))
+            tight_budget = max(900, full_unbounded.total_tokens // 2)
+
+            auto_res = pack_repository(
+                root,
+                PackOptions(budget=tight_budget, auto_skeleton=True),
+            )
+            plain_res = pack_repository(
+                root,
+                PackOptions(budget=tight_budget, auto_skeleton=False),
+            )
+
+            self.assertLessEqual(auto_res.total_tokens, tight_budget)
+            self.assertGreater(auto_res.full_count, 0)
+            self.assertGreater(auto_res.skeleton_count, 0)
+            # Auto-skeleton should cover strictly more files within the same token budget
+            self.assertGreater(len(auto_res.entries), len(plain_res.entries))
+
+            modes_by_path = {e.rel_path: e.mode for e in auto_res.entries}
+            self.assertEqual(modes_by_path.get("README.md"), "full")
+            self.assertEqual(modes_by_path.get("src/cli.py"), "full")
+
+    def test_auto_skeleton_recency_boost_prefers_recently_modified_peer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            old_file = root / "src" / "alpha_service.py"
+            recent_file = root / "src" / "zeta_service.py"
+
+            old_file.write_text(_build_verbose_python_module("AlphaService", 5), encoding="utf-8")
+            recent_file.write_text(_build_verbose_python_module("ZetaService", 5), encoding="utf-8")
+
+            os.utime(old_file, (1_700_000_000, 1_700_000_000))
+            os.utime(recent_file, (1_700_100_000, 1_700_100_000))
+
+            # Budget permits one full module + one skeleton module, not two full modules
+            unbounded = pack_repository(root)
+            mid_budget = int(unbounded.total_tokens * 0.82)
+
+            res = pack_repository(root, PackOptions(budget=mid_budget, auto_skeleton=True))
+            self.assertLessEqual(res.total_tokens, mid_budget)
+            modes = {e.rel_path: e.mode for e in res.entries}
+            self.assertEqual(modes.get("src/zeta_service.py"), "full")
+            self.assertEqual(modes.get("src/alpha_service.py"), "skeleton")
+
+    def test_markdown_bundle_dynamic_backtick_fencing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "README.md").write_text(
+                "# Guide\n\n```python\nprint('nested fence')\n```\n",
+                encoding="utf-8",
+            )
+            res = pack_repository(root, PackOptions(output_format="markdown"))
+            self.assertIn("````markdown", res.rendered)
+
+    def test_xml_bundle_is_well_formed_parseable_xml(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tricky.py").write_text(
+                'EXPR = "a < b & c > d and ]]> tag"\n',
+                encoding="utf-8",
+            )
+            res = pack_repository(root, PackOptions(output_format="xml"))
+            xml_root = ET.fromstring(res.rendered)
+            self.assertEqual(xml_root.tag, "repository_context")
+            files_el = xml_root.find("files")
+            self.assertIsNotNone(files_el)
+            file_nodes = list(files_el) if files_el is not None else []
+            self.assertEqual(len(file_nodes), 1)
+            self.assertEqual(file_nodes[0].attrib["path"], "tricky.py")
+            self.assertIn("]]> tag", file_nodes[0].text or "")
+
+    def test_json_bundle_redaction_and_no_redact_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tok = "".join(["gh", "p_", "mN4pQ6rS" * 5])
+            (root / "client.py").write_text(f'TOKEN = "{tok}"\n', encoding="utf-8")
+
+            redacted = pack_repository(root, PackOptions(output_format="json", redact=True))
+            parsed_red = json.loads(redacted.rendered)
+            self.assertEqual(parsed_red["metadata"]["redactions"], 1)
+            self.assertNotIn(tok, redacted.rendered)
+            self.assertIn("[REDACTED:GITHUB_TOKEN]", parsed_red["files"][0]["content"])
+
+            raw = pack_repository(root, PackOptions(output_format="json", redact=False))
+            parsed_raw = json.loads(raw.rendered)
+            self.assertEqual(parsed_raw["metadata"]["redactions"], 0)
+            self.assertIn(tok, parsed_raw["files"][0]["content"])
+
+    def test_cli_tree_ascii_and_json_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "main.py").write_text("def main() -> None:\n    pass\n", encoding="utf-8")
+
+            out_ascii = io.StringIO()
+            code_ascii = main(["tree", str(root), "--ascii", "--top", "5"], stdout=out_ascii)
+            self.assertEqual(code_ascii, 0)
+            self.assertIn("By Directory:", out_ascii.getvalue())
+            self.assertIn("main.py", out_ascii.getvalue())
+
+            out_json = io.StringIO()
+            code_json = main(["tree", str(root), "--json"], stdout=out_json)
+            self.assertEqual(code_json, 0)
+            payload = json.loads(out_json.getvalue())
+            self.assertEqual(payload["total_files"], 1)
+            self.assertEqual(payload["by_language"][0]["language"], "Python")
+
+    def test_cli_bundle_writes_output_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            (repo / "app.py").write_text(_build_verbose_python_module("App", 3), encoding="utf-8")
+            out_md = Path(tmp) / "out" / "context.md"
+
+            out = io.StringIO()
+            err = io.StringIO()
+            rc = main(
+                ["bundle", str(repo), "--skeleton", "-o", str(out_md)],
+                stdout=out,
+                stderr=err,
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue(out_md.is_file())
+            written = out_md.read_text(encoding="utf-8")
+            self.assertIn("## app.py [skeleton]", written)
+            self.assertIn("Wrote", err.getvalue())
+
+    def test_cli_audit_secrets_exit_codes_and_non_leaking_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clean_file = root / "clean.py"
+            clean_file.write_text("X = 42\n", encoding="utf-8")
+
+            out_clean = io.StringIO()
+            self.assertEqual(main(["audit-secrets", str(root)], stdout=out_clean), 0)
+            self.assertIn("No secrets detected", out_clean.getvalue())
+
+            leaked = "".join(["AK", "IA", "8Z7Y6X5W4V3U2T1S"])
+            (root / "creds.py").write_text(f'AWS_ID = "{leaked}"\n', encoding="utf-8")
+
+            out_dirty = io.StringIO()
+            self.assertEqual(main(["audit-secrets", str(root)], stdout=out_dirty), 1)
+            report = out_dirty.getvalue()
+            self.assertIn("creds.py:1:", report)
+            self.assertIn("[AWS_KEY]", report)
+            self.assertNotIn(leaked, report)
+
+            out_json = io.StringIO()
+            self.assertEqual(main(["audit-secrets", str(root), "--json"], stdout=out_json), 1)
+            parsed = json.loads(out_json.getvalue())
+            self.assertEqual(parsed["secrets_found"], 1)
+
+    def test_cli_error_handling_for_missing_path_and_invalid_budget(self) -> None:
+        err = io.StringIO()
+        out = io.StringIO()
+        rc_missing = main(["tree", "/nonexistent/ctxpack/path/xyz987"], stdout=out, stderr=err)
+        self.assertEqual(rc_missing, 2)
+        self.assertIn("ctxpack: error:", err.getvalue())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            err2 = io.StringIO()
+            rc_budget = main(["bundle", tmp, "--budget", "0"], stdout=out, stderr=err2)
+            self.assertEqual(rc_budget, 2)
+            self.assertIn("positive integer", err2.getvalue())
+
+    def test_module_subprocess_version_and_help(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(repo_root / "src")
+
+        ver = subprocess.run(
+            [sys.executable, "-m", "ctxpack", "--version"],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(ver.returncode, 0)
+        self.assertIn("ctxpack 0.1.0", ver.stdout)
+
+        hlp = subprocess.run(
+            [sys.executable, "-m", "ctxpack", "--help"],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(hlp.returncode, 0)
+        self.assertIn("audit-secrets", hlp.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
