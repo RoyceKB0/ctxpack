@@ -1,0 +1,614 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'self';"
+  />
+  <meta
+    name="description"
+    content="ctxpack Context Window Studio — 100% client-side interactive codebase token treemap, LLM context window fill simulator, AST auto-skeleton &amp; KV-cache prefix optimizer, and PageRank blast-radius slicer."
+  />
+  <title>ctxpack v1.0.0 — Interactive Context Window Studio &amp; Codebase Token Treemap</title>
+  <link
+    rel="icon"
+    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b0f17' stroke='%232d3b52' stroke-width='2'/%3E%3Crect x='5' y='5' width='13' height='13' rx='2.5' fill='%233b82f6'/%3E%3Crect x='20' y='5' width='7' height='13' rx='2' fill='%2310b981'/%3E%3Crect x='5' y='20' width='8' height='7' rx='2' fill='%23a855f7'/%3E%3Crect x='15' y='20' width='12' height='7' rx='2' fill='%23f59e0b'/%3E%3C/svg%3E"
+  />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-glyph" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+            <rect x="2" y="2" width="11" height="11" rx="2.2" fill="#3b82f6" />
+            <rect x="15" y="2" width="7" height="11" rx="1.8" fill="#10b981" fill-opacity="0.88" />
+            <rect x="2" y="15" width="7" height="7" rx="1.8" fill="#a855f7" fill-opacity="0.88" />
+            <rect x="11" y="15" width="11" height="7" rx="2.2" fill="#f59e0b" fill-opacity="0.9" />
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title-row">
+            <h1 class="brand-name">ctxpack</h1>
+            <span class="version-pill">v1.0.0</span>
+            <span class="studio-tag">Context Window Studio</span>
+          </div>
+          <p class="brand-subtitle">
+            Squarified Token Treemap &middot; AST Auto-Skeleton Simulator &middot; KV-Cache Prefix Optimizer &middot; PageRank Blast-Radius Slicer
+          </p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <span class="privacy-badge" title="Enforced via Content-Security-Policy: connect-src 'none'">
+          <span class="status-dot" aria-hidden="true"></span>
+          100% Offline Client-Side &middot; Zero Telemetry
+        </span>
+        <button type="button" id="open-import-btn" class="btn btn-accent">
+          Import ctxpack JSON
+        </button>
+        <button type="button" id="export-report-btn" class="btn btn-ghost" title="Download current window simulation report as JSON">
+          Export Report
+        </button>
+        <a
+          class="btn btn-ghost repo-link"
+          href="https://github.com/RoyceKB0/ctxpack"
+          target="_blank"
+          rel="noopener noreferrer"
+        >GitHub &nearr;</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="studio-shell">
+    <!-- PRESETS & LIVE CLI COMMAND RIBBON -->
+    <section class="ribbon-card" aria-label="Repository Presets and CLI Command Generator">
+      <div class="preset-strip">
+        <div class="preset-group" id="repo-presets" role="group" aria-label="Sample Architecture Presets">
+          <span class="strip-label">Repository:</span>
+          <button type="button" id="preset-ctxpack" class="preset-pill active" data-repo="ctxpack">
+            ctxpack v1.0 (Python Context Engine)
+          </button>
+          <button type="button" id="preset-polyglot" class="preset-pill" data-repo="polyglot">
+            Polyglot Microservices Monorepo (TS + Go + C#)
+          </button>
+          <button type="button" id="preset-saas" class="preset-pill" data-repo="saas">
+            Large Full-Stack SaaS (340K &rarr; 128K Auto-Skeleton Fit)
+          </button>
+          <button type="button" id="custom-repo-pill" class="preset-pill custom-pill" data-repo="custom" hidden>
+            Imported Repo
+          </button>
+        </div>
+        <div id="repo-headline-stats" class="repo-headline-stats" aria-live="polite"></div>
+      </div>
+
+      <div class="cli-bar">
+        <div class="cli-code-wrap">
+          <span class="cli-prompt" aria-hidden="true">$</span>
+          <code id="cli-command-text" class="cli-command-text">ctxpack bundle . --window 128k --auto-skeleton --kv-cache --smart-rank -o context.md</code>
+        </div>
+        <div class="cli-actions">
+          <span id="cli-secondary-hint" class="cli-secondary-hint" hidden></span>
+          <button type="button" id="copy-cli-btn" class="btn btn-primary">
+            Copy CLI Command
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 1: LIVE CONTEXT WINDOW FILL GAUGE & SIMULATOR -->
+    <section class="card simulator-card" aria-label="Context Window Fill Gauge and Packing Simulator">
+      <div class="sim-controls-grid">
+        <!-- Model Window Presets -->
+        <div class="control-block">
+          <div class="control-header">
+            <span class="control-label">Target Model Context Window</span>
+            <span id="active-model-badge" class="micro-badge">128K Tier</span>
+          </div>
+          <div id="model-presets" class="pill-row" role="group" aria-label="Model Context Window Presets">
+            <button type="button" class="model-pill" data-model="local-32k">Local 32K</button>
+            <button type="button" class="model-pill active" data-model="gpt4o-128k">GPT-4o / DeepSeek 128K</button>
+            <button type="button" class="model-pill" data-model="claude-200k">Claude / o3 200K</button>
+            <button type="button" class="model-pill" data-model="gemini-1m">Gemini / Claude 1M</button>
+            <button type="button" class="model-pill" data-model="gemini-2m">Gemini 2M</button>
+          </div>
+        </div>
+
+        <!-- Custom Token Window & Output Reserve Sliders -->
+        <div class="control-block sliders-block">
+          <div class="slider-row">
+            <div class="slider-meta">
+              <label for="window-slider" class="control-label">Window Capacity</label>
+              <div class="slider-val-group">
+                <input
+                  type="number"
+                  id="window-number-input"
+                  class="compact-num-input"
+                  min="2000"
+                  max="2000000"
+                  step="1000"
+                  value="128000"
+                  aria-label="Custom context window token limit"
+                />
+                <span id="window-display-val" class="mono-val">128,000 tok</span>
+              </div>
+            </div>
+            <input
+              type="range"
+              id="window-slider"
+              class="studio-slider"
+              min="2000"
+              max="2000000"
+              step="1000"
+              value="128000"
+            />
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-meta">
+              <label for="reserve-slider" class="control-label">Output Reserve Headroom</label>
+              <span id="reserve-display-val" class="mono-val">16,000 tok (12.5%)</span>
+            </div>
+            <input
+              type="range"
+              id="reserve-slider"
+              class="studio-slider reserve-tone"
+              min="0"
+              max="128000"
+              step="500"
+              value="16000"
+            />
+          </div>
+        </div>
+
+        <!-- Packing Strategy & KV-Cache / Smart-Rank Toggles -->
+        <div class="control-block strategy-block">
+          <div class="control-header">
+            <span class="control-label">Packing Strategy &amp; Prefix Engine</span>
+            <span id="usable-budget-label" class="micro-badge subtle">Usable Input: 112,000 tok</span>
+          </div>
+          <div id="strategy-group" class="segmented-control" role="group" aria-label="Packing Strategy">
+            <button type="button" id="strat-auto-skeleton" class="seg-btn active" data-strategy="auto-skeleton">
+              Auto-Skeleton Fit
+            </button>
+            <button type="button" id="strat-full" class="seg-btn" data-strategy="full">
+              Full Only
+            </button>
+            <button type="button" id="strat-skeleton" class="seg-btn" data-strategy="skeleton">
+              All Skeletons
+            </button>
+          </div>
+
+          <div class="toggles-row">
+            <label class="toggle-chip" for="toggle-kv-cache" title="Orders prompt into Tier 0 Manifests -> Tier 1 AST Skeletons -> Tier 2 Active Full Source to maximize multi-turn LLM KV-cache prefix reuse">
+              <input type="checkbox" id="toggle-kv-cache" checked />
+              <span>KV-Cache Prefix Order</span>
+              <span id="kv-hit-badge" class="chip-metric">88% hit</span>
+            </label>
+
+            <label class="toggle-chip" for="toggle-smart-rank" title="Boosts file priority using intra-repository dependency graph PageRank centrality">
+              <input type="checkbox" id="toggle-smart-rank" checked />
+              <span>PageRank Smart-Rank</span>
+            </label>
+
+            <label class="toggle-chip" for="toggle-repo-map" title="Prepends compact architectural PageRank repository map &amp; symbol index">
+              <input type="checkbox" id="toggle-repo-map" />
+              <span>Prepend Repo-Map</span>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <!-- Segmented Fill Bar -->
+      <div class="fill-gauge-section">
+        <div class="gauge-topline">
+          <div class="gauge-status-left">
+            <span id="gauge-status-pill" class="status-pill fit">100% REPO FIT</span>
+            <span id="gauge-summary-text" class="gauge-summary-text"></span>
+          </div>
+          <div class="gauge-status-right">
+            <span id="gauge-compression-saved" class="savings-pill"></span>
+            <span id="gauge-utilization-pct" class="utilization-readout"></span>
+          </div>
+        </div>
+
+        <div id="fill-bar-track" class="fill-bar-track" role="meter" aria-label="Context Window Token Breakdown" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
+          <div id="seg-prefix" class="fill-seg seg-prefix" title="Static &amp; Repo-Map Prefix (KV-Cached)"></div>
+          <div id="seg-full" class="fill-seg seg-full" title="Full-Fidelity Focal Files"></div>
+          <div id="seg-skeleton" class="fill-seg seg-skeleton" title="AST-Skeletonized Files"></div>
+          <div id="seg-reserve" class="fill-seg seg-reserve" title="Reserved Output Headroom"></div>
+          <div id="seg-slack" class="fill-seg seg-slack" title="Free Window Slack"></div>
+        </div>
+
+        <div id="overflow-banner" class="overflow-banner" hidden>
+          <div class="overflow-msg">
+            <strong id="overflow-title">Omitted Overflow Warning</strong>
+            <span id="overflow-detail"></span>
+          </div>
+          <div class="overflow-actions">
+            <button type="button" id="apply-autoskel-fix-btn" class="btn btn-warn-action">
+              Switch to Auto-Skeleton Fit
+            </button>
+          </div>
+        </div>
+
+        <!-- 5-Segment Legend Telemetry Grid -->
+        <div class="segment-legend-grid">
+          <div class="legend-card prefix-card">
+            <div class="legend-head">
+              <span class="swatch swatch-prefix"></span>
+              <span class="legend-title">Static &amp; Repo-Map Prefix (KV-Cached)</span>
+            </div>
+            <div class="legend-nums">
+              <span id="legend-prefix-val" class="legend-tok">0 tok</span>
+              <span id="legend-prefix-pct" class="legend-pct">0.0%</span>
+            </div>
+          </div>
+
+          <div class="legend-card full-card">
+            <div class="legend-head">
+              <span class="swatch swatch-full"></span>
+              <span class="legend-title">Full-Fidelity Focal Files</span>
+            </div>
+            <div class="legend-nums">
+              <span id="legend-full-val" class="legend-tok">0 tok</span>
+              <span id="legend-full-pct" class="legend-pct">0.0%</span>
+            </div>
+          </div>
+
+          <div class="legend-card skel-card">
+            <div class="legend-head">
+              <span class="swatch swatch-skeleton"></span>
+              <span class="legend-title">AST-Skeletonized Files</span>
+            </div>
+            <div class="legend-nums">
+              <span id="legend-skeleton-val" class="legend-tok">0 tok</span>
+              <span id="legend-skeleton-pct" class="legend-pct">0.0%</span>
+            </div>
+          </div>
+
+          <div class="legend-card reserve-card">
+            <div class="legend-head">
+              <span class="swatch swatch-reserve"></span>
+              <span class="legend-title">Reserved Output Headroom</span>
+            </div>
+            <div class="legend-nums">
+              <span id="legend-reserve-val" class="legend-tok">0 tok</span>
+              <span id="legend-reserve-pct" class="legend-pct">0.0%</span>
+            </div>
+          </div>
+
+          <div id="legend-slack-card" class="legend-card slack-card">
+            <div class="legend-head">
+              <span id="legend-slack-swatch" class="swatch swatch-slack"></span>
+              <span id="legend-slack-title" class="legend-title">Free Window Slack</span>
+            </div>
+            <div class="legend-nums">
+              <span id="legend-slack-val" class="legend-tok">0 tok</span>
+              <span id="legend-slack-pct" class="legend-pct">0.0%</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- KV-Cache 3-Tier Prompt Prefix Strip -->
+        <div id="kv-pipeline-strip" class="kv-pipeline-strip">
+          <div class="kv-pipeline-label">
+            <span class="kv-tag">KV-CACHE TIER PIPELINE</span>
+            <span id="kv-cache-telemetry" class="kv-telemetry-text"></span>
+          </div>
+          <div class="kv-tiers-row">
+            <div class="kv-tier tier-0">
+              <span class="tier-badge">Tier 0 &middot; Immutable Static</span>
+              <span id="kv-tier0-stat" class="tier-stat">Manifests &amp; Repo-Map</span>
+            </div>
+            <span class="tier-arrow" aria-hidden="true">&rarr;</span>
+            <div class="kv-tier tier-1">
+              <span class="tier-badge">Tier 1 &middot; Stable Signatures</span>
+              <span id="kv-tier1-stat" class="tier-stat">AST Skeletons</span>
+            </div>
+            <span class="tier-arrow" aria-hidden="true">&rarr;</span>
+            <div class="kv-tier tier-2">
+              <span class="tier-badge">Tier 2 &middot; Volatile Suffix</span>
+              <span id="kv-tier2-stat" class="tier-stat">Active Full Source</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 2: SQUARIFIED TREEMAP + FILE & GRAPH INSPECTOR -->
+    <section class="workbench-grid" aria-label="Codebase Token Treemap and File Inspector">
+      <!-- Left: Interactive Squarified SVG Treemap -->
+      <div class="card treemap-pane">
+        <div class="treemap-toolbar">
+          <div class="toolbar-left">
+            <h2 class="pane-heading">Squarified Codebase Token Treemap</h2>
+            <input
+              type="search"
+              id="treemap-search"
+              class="search-input"
+              placeholder="Filter path or language..."
+              aria-label="Filter files in treemap"
+            />
+          </div>
+
+          <div class="toolbar-right">
+            <div class="mini-seg" role="group" aria-label="Treemap Grouping">
+              <button type="button" id="layout-grouped-btn" class="mini-seg-btn active">By Directory</button>
+              <button type="button" id="layout-flat-btn" class="mini-seg-btn">Flat Area</button>
+            </div>
+
+            <div class="mini-seg" role="group" aria-label="Treemap Area Metric">
+              <button type="button" id="metric-raw-btn" class="mini-seg-btn active">Raw Tokens</button>
+              <button type="button" id="metric-packed-btn" class="mini-seg-btn">Packed Tokens</button>
+            </div>
+
+            <label class="inline-check" for="click-slice-toggle" title="Clicking any file tile simulates ctxpack slice &lt;file&gt; --hops N blast-radius slicing">
+              <input type="checkbox" id="click-slice-toggle" checked />
+              <span>Click-to-Slice</span>
+            </label>
+
+            <select id="slice-hops-select" class="compact-select" aria-label="Blast-radius hop count">
+              <option value="1">1 hop</option>
+              <option value="2" selected>2 hops</option>
+              <option value="3">3 hops</option>
+            </select>
+
+            <select id="slice-dir-select" class="compact-select" aria-label="Blast-radius traversal direction">
+              <option value="both" selected>Deps + Callers</option>
+              <option value="deps">Imports Only</option>
+              <option value="dependents">Callers Only</option>
+            </select>
+
+            <label class="inline-check" for="toggle-dep-arcs" title="Overlay intra-repository dependency graph arcs on hover and focus">
+              <input type="checkbox" id="toggle-dep-arcs" checked />
+              <span>Graph Arcs</span>
+            </label>
+
+            <button type="button" id="reset-overrides-btn" class="btn btn-xs btn-ghost" hidden>
+              Reset Pins
+            </button>
+          </div>
+        </div>
+
+        <!-- Active Blast-Radius Slice Banner -->
+        <div id="active-slice-bar" class="active-slice-bar" hidden>
+          <div class="slice-info">
+            <span class="slice-pulse" aria-hidden="true"></span>
+            <span id="active-slice-text"></span>
+          </div>
+          <button type="button" id="clear-slice-btn" class="btn btn-xs btn-slice-clear">
+            Exit Slice (Full Repo)
+          </button>
+        </div>
+
+        <!-- SVG Squarified Treemap Viewport -->
+        <div id="treemap-stage" class="treemap-stage">
+          <svg
+            id="treemap-svg"
+            class="treemap-svg"
+            viewBox="0 0 960 540"
+            preserveAspectRatio="none"
+            role="img"
+            aria-label="Interactive 2D squarified codebase token treemap"
+          >
+            <defs>
+              <pattern id="skel-hatch-pattern" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(35)">
+                <line x1="0" y1="0" x2="0" y2="10" stroke="rgba(11, 15, 23, 0.48)" stroke-width="4" />
+              </pattern>
+              <pattern id="omit-hatch-pattern" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(-45)">
+                <line x1="0" y1="0" x2="0" y2="8" stroke="rgba(148, 163, 184, 0.14)" stroke-width="2" />
+              </pattern>
+              <marker id="arrow-import" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#38bdf8" />
+              </marker>
+              <marker id="arrow-dependent" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#fbbf24" />
+              </marker>
+            </defs>
+            <g id="treemap-dirs-layer"></g>
+            <g id="treemap-tiles-layer"></g>
+            <g id="treemap-arcs-layer" class="arcs-layer"></g>
+          </svg>
+
+          <div id="treemap-tooltip" class="treemap-tooltip" hidden></div>
+        </div>
+
+        <!-- Language & Mode Visual Key -->
+        <div class="treemap-footer-legend">
+          <div class="lang-key-group">
+            <span class="key-item"><i class="lang-dot lang-python"></i>Python</span>
+            <span class="key-item"><i class="lang-dot lang-ts"></i>TypeScript / JS</span>
+            <span class="key-item"><i class="lang-dot lang-go"></i>Go</span>
+            <span class="key-item"><i class="lang-dot lang-csharp"></i>C#</span>
+            <span class="key-item"><i class="lang-dot lang-rust"></i>Rust</span>
+            <span class="key-item"><i class="lang-dot lang-docs"></i>Docs &amp; Config</span>
+          </div>
+          <div class="mode-key-group">
+            <span class="mode-pill-sample sample-full">FULL 100%</span>
+            <span class="mode-pill-sample sample-skel">SKEL -74% (Hatched)</span>
+            <span class="mode-pill-sample sample-omit">OMITTED</span>
+            <span class="arc-key"><i class="arc-line import-arc"></i>Imports</span>
+            <span class="arc-key"><i class="arc-line caller-arc"></i>Callers</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Right: File Telemetry Inspector & Ordered Prompt Stream -->
+      <aside class="card inspector-pane" aria-label="Selected File Inspector">
+        <div class="inspector-top">
+          <div class="insp-badges-row">
+            <span id="insp-lang-badge" class="lang-badge">Python</span>
+            <span id="insp-mode-badge" class="mode-badge mode-full">FULL</span>
+            <span id="insp-hop-badge" class="hop-badge" hidden>0-HOP TARGET</span>
+          </div>
+          <h3 id="insp-path" class="insp-path">src/ctxpack/packer.py</h3>
+
+          <div class="insp-actions-row">
+            <button type="button" id="insp-slice-btn" class="btn btn-xs btn-accent">
+              Slice 2-Hop Blast Radius
+            </button>
+            <button type="button" id="insp-pin-btn" class="btn btn-xs btn-ghost">
+              Pin Full
+            </button>
+            <button type="button" id="insp-exclude-btn" class="btn btn-xs btn-ghost">
+              Exclude
+            </button>
+          </div>
+
+          <div class="insp-metrics-grid">
+            <div class="metric-cell">
+              <span class="metric-k">Full Fidelity</span>
+              <span id="insp-full-tokens" class="metric-v">0 tok</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-k">AST Skeleton</span>
+              <span id="insp-skel-tokens" class="metric-v">0 tok</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-k">PageRank Score</span>
+              <span id="insp-pagerank" class="metric-v">0.000</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-k">Prompt Tier &amp; Prio</span>
+              <span id="insp-tier-prio" class="metric-v">Tier 2</span>
+            </div>
+          </div>
+
+          <div class="dep-section">
+            <div class="dep-block">
+              <span id="insp-imports-heading" class="dep-heading">Imports (0)</span>
+              <div id="insp-imports-list" class="dep-chips"></div>
+            </div>
+            <div class="dep-block">
+              <span id="insp-dependents-heading" class="dep-heading">Imported By / Dependents (0)</span>
+              <div id="insp-dependents-list" class="dep-chips"></div>
+            </div>
+          </div>
+
+          <div class="code-preview-block">
+            <div class="preview-header">
+              <span class="dep-heading">Representation Preview</span>
+              <div class="mini-seg" role="group" aria-label="Preview Representation">
+                <button type="button" id="preview-tab-skel" class="mini-seg-btn active">AST Skeleton</button>
+                <button type="button" id="preview-tab-full" class="mini-seg-btn">Full Source</button>
+              </div>
+            </div>
+            <pre id="insp-code-preview" class="insp-code-preview" tabindex="0"></pre>
+          </div>
+        </div>
+
+        <div class="stream-section">
+          <div class="stream-header">
+            <span class="dep-heading">Packed Prompt Order</span>
+            <span id="stream-count-badge" class="micro-badge subtle">0 files</span>
+          </div>
+          <div id="packed-stream-list" class="packed-stream-list" role="list"></div>
+        </div>
+      </aside>
+    </section>
+
+    <!-- SECTION 3: CROSS-MODEL CONTEXT WINDOW EVALUATION MATRIX -->
+    <section class="card models-matrix-card" aria-label="Cross-Model Context Window Evaluation Matrix">
+      <div class="matrix-header">
+        <div>
+          <h2 class="pane-heading">Cross-Model Context Window Fit Matrix (`ctxpack models`)</h2>
+          <p class="matrix-subtitle">
+            Real-time evaluation of the active repository across local and frontier LLM context windows. Click any row to load its profile.
+          </p>
+        </div>
+      </div>
+      <div class="table-scroll">
+        <table class="models-table">
+          <thead>
+            <tr>
+              <th>Model Profile</th>
+              <th>Context Window</th>
+              <th>Output Reserve</th>
+              <th>Raw Repo Utilization</th>
+              <th>Auto-Skeleton Utilization</th>
+              <th>Recommended Mode</th>
+            </tr>
+          </thead>
+          <tbody id="models-matrix-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <footer class="studio-footer">
+    <div class="footer-inner">
+      <span>
+        <strong>ctxpack v1.0.0</strong> &mdash; Zero-dependency Python Context Window Engineering Suite &amp; MCP Server
+      </span>
+      <span>
+        Strict CSP (<code>connect-src 'none'</code>) &middot; Repository source &amp; JSON profiles never leave your browser.
+      </span>
+    </div>
+  </footer>
+
+  <!-- IMPORT REAL CTXPACK JSON MODAL -->
+  <div
+    id="import-modal"
+    class="modal-backdrop"
+    hidden
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="import-modal-title"
+  >
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <div>
+          <h2 id="import-modal-title" class="modal-title">Import Local Repository JSON (`ctxpack`)</h2>
+          <p class="modal-subtitle">
+            Visualize your own codebase offline by importing output from <code>ctxpack tree --json</code> or <code>ctxpack bundle --format json</code>.
+          </p>
+        </div>
+        <button type="button" id="import-close-x" class="modal-close-btn" aria-label="Close modal">&times;</button>
+      </div>
+
+      <div class="modal-cli-tips">
+        <div class="tip-row">
+          <span class="tip-tag">Fast Token Profile</span>
+          <code>ctxpack tree . --top 500 --json &gt; tree.json</code>
+        </div>
+        <div class="tip-row">
+          <span class="tip-tag">Full Graph + Code</span>
+          <code>ctxpack bundle . --format json &gt; bundle.json</code>
+        </div>
+      </div>
+
+      <div id="import-dropzone" class="import-dropzone" tabindex="0">
+        <input type="file" id="import-file-input" accept=".json,application/json" hidden />
+        <p class="drop-headline">Drag &amp; drop <code>tree.json</code> or <code>bundle.json</code> here</p>
+        <div class="drop-btn-row">
+          <button type="button" id="import-browse-btn" class="btn btn-ghost">Choose JSON File</button>
+          <button type="button" id="load-sample-tree-json" class="btn btn-xs btn-ghost">Paste Demo tree --json</button>
+          <button type="button" id="load-sample-bundle-json" class="btn btn-xs btn-ghost">Paste Demo bundle --format json</button>
+        </div>
+      </div>
+
+      <label for="import-json-textarea" class="control-label">Or paste raw JSON output:</label>
+      <textarea
+        id="import-json-textarea"
+        class="json-textarea"
+        rows="9"
+        spellcheck="false"
+        placeholder='{"root": "my-service", "total_tokens": 68400, "top_files": [{"path": "src/main.py", "language": "Python", "tokens": 4200}]}'
+      ></textarea>
+
+      <div id="import-error-msg" class="import-error-msg" hidden role="alert"></div>
+
+      <div class="modal-footer">
+        <button type="button" id="import-cancel-btn" class="btn btn-ghost">Cancel</button>
+        <button type="button" id="import-apply-btn" class="btn btn-primary">Visualize Repository</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>
