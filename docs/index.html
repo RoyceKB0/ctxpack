@@ -5,13 +5,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta
     http-equiv="Content-Security-Policy"
-    content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'self';"
+    content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self';"
   />
   <meta
     name="description"
-    content="ctxpack Context Window Studio — 100% client-side interactive codebase token treemap, LLM context window fill simulator, AST auto-skeleton &amp; KV-cache prefix optimizer, and PageRank blast-radius slicer."
+    content="ctxpack v1.2.0 Context Window Studio — Interactive codebase token treemap, LLM context window fill simulator, JSON safety limits &amp; vector compactor, BM25 query ranker, HTTP envelope generator, and local ctxpack serve connector."
   />
-  <title>ctxpack v1.0.0 — Interactive Context Window Studio &amp; Codebase Token Treemap</title>
+  <title>ctxpack v1.2.0 — Interactive Context Window Studio, JSON Compactor &amp; HTTP/MCP Workbench</title>
   <link
     rel="icon"
     href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b0f17' stroke='%232d3b52' stroke-width='2'/%3E%3Crect x='5' y='5' width='13' height='13' rx='2.5' fill='%233b82f6'/%3E%3Crect x='20' y='5' width='7' height='13' rx='2' fill='%2310b981'/%3E%3Crect x='5' y='20' width='8' height='7' rx='2' fill='%23a855f7'/%3E%3Crect x='15' y='20' width='12' height='7' rx='2' fill='%23f59e0b'/%3E%3C/svg%3E"
@@ -33,20 +33,46 @@
         <div>
           <div class="brand-title-row">
             <h1 class="brand-name">ctxpack</h1>
-            <span class="version-pill">v1.0.0</span>
+            <span class="version-pill">v1.2.0</span>
             <span class="studio-tag">Context Window Studio</span>
           </div>
           <p class="brand-subtitle">
-            Squarified Token Treemap &middot; AST Auto-Skeleton Simulator &middot; KV-Cache Prefix Optimizer &middot; PageRank Blast-Radius Slicer
+            Squarified Treemap &middot; Auto-Skeleton &amp; KV-Cache Simulator &middot; JSON Limits Compactor &middot; BM25 Query &amp; HTTP Envelopes
           </p>
         </div>
       </div>
 
       <div class="topbar-actions">
-        <span class="privacy-badge" title="Enforced via Content-Security-Policy: connect-src 'none'">
-          <span class="status-dot" aria-hidden="true"></span>
-          100% Offline Client-Side &middot; Zero Telemetry
-        </span>
+        <button
+          type="button"
+          id="server-mode-pill"
+          class="connection-pill offline"
+          title="Same-origin connector: auto-detects local `ctxpack serve` via ./health (CSP connect-src 'self'; zero external network calls)"
+        >
+          <span id="server-status-dot" class="status-dot" aria-hidden="true"></span>
+          <span id="server-mode-label">Offline Studio Mode</span>
+        </button>
+        <button
+          type="button"
+          id="sync-live-tree-btn"
+          class="btn btn-live"
+          hidden
+          title="GET ./api/v1/tree from local ctxpack serve"
+        >
+          Sync Live Workspace
+        </button>
+        <button
+          type="button"
+          id="live-http-pack-btn"
+          class="btn btn-live"
+          hidden
+          title="POST ./api/v1/bundle to local ctxpack serve"
+        >
+          Live HTTP Pack
+        </button>
+        <button type="button" id="jump-json-lab-btn" class="btn btn-ghost">
+          JSON Limits Lab
+        </button>
         <button type="button" id="open-import-btn" class="btn btn-accent">
           Import ctxpack JSON
         </button>
@@ -64,13 +90,13 @@
   </header>
 
   <main class="studio-shell">
-    <!-- PRESETS & LIVE CLI COMMAND RIBBON -->
-    <section class="ribbon-card" aria-label="Repository Presets and CLI Command Generator">
+    <!-- PRESETS, BM25 TASK QUERY & LIVE CLI COMMAND RIBBON -->
+    <section class="ribbon-card" aria-label="Repository Presets, BM25 Query Ranker, and CLI Command Generator">
       <div class="preset-strip">
         <div class="preset-group" id="repo-presets" role="group" aria-label="Sample Architecture Presets">
           <span class="strip-label">Repository:</span>
           <button type="button" id="preset-ctxpack" class="preset-pill active" data-repo="ctxpack">
-            ctxpack v1.0 (Python Context Engine)
+            ctxpack v1.2 (Python Context Engine)
           </button>
           <button type="button" id="preset-polyglot" class="preset-pill" data-repo="polyglot">
             Polyglot Microservices Monorepo (TS + Go + C#)
@@ -85,12 +111,34 @@
         <div id="repo-headline-stats" class="repo-headline-stats" aria-live="polite"></div>
       </div>
 
+      <!-- BM25 Task Query & 1-Hop Graph Ranker Bar -->
+      <div class="query-rank-bar">
+        <div class="query-input-wrap">
+          <span class="query-badge">BM25 QUERY</span>
+          <input
+            type="search"
+            id="bm25-query-input"
+            class="bm25-query-input"
+            placeholder="Rank &amp; fill context for task (e.g. 'pagerank blast radius slice' or 'skeleton token budget')..."
+            aria-label="BM25 task query context ranker"
+          />
+          <button type="button" id="clear-query-btn" class="btn btn-xs btn-ghost" hidden>
+            Clear Query
+          </button>
+        </div>
+        <div class="query-presets-wrap">
+          <div id="query-preset-chips" class="query-chips-row"></div>
+          <span id="bm25-query-stats" class="bm25-stats-pill" hidden></span>
+        </div>
+      </div>
+
       <div class="cli-bar">
         <div class="cli-code-wrap">
           <span class="cli-prompt" aria-hidden="true">$</span>
           <code id="cli-command-text" class="cli-command-text">ctxpack bundle . --window 128k --auto-skeleton --kv-cache --smart-rank -o context.md</code>
         </div>
         <div class="cli-actions">
+          <span id="live-server-telemetry" class="live-telemetry-pill" hidden></span>
           <span id="cli-secondary-hint" class="cli-secondary-hint" hidden></span>
           <button type="button" id="copy-cli-btn" class="btn btn-primary">
             Copy CLI Command
@@ -444,6 +492,7 @@
             <span id="insp-lang-badge" class="lang-badge">Python</span>
             <span id="insp-mode-badge" class="mode-badge mode-full">FULL</span>
             <span id="insp-hop-badge" class="hop-badge" hidden>0-HOP TARGET</span>
+            <span id="insp-bm25-badge" class="bm25-hit-badge" hidden>BM25 HIT</span>
           </div>
           <h3 id="insp-path" class="insp-path">src/ctxpack/packer.py</h3>
 
@@ -511,7 +560,173 @@
       </aside>
     </section>
 
-    <!-- SECTION 3: CROSS-MODEL CONTEXT WINDOW EVALUATION MATRIX -->
+    <!-- SECTION 3: INTERACTIVE JSON LIMITS & PAYLOAD COMPACTOR + PROVIDER HTTP ENVELOPE LABS -->
+    <section id="v12-labs-grid" class="labs-dual-grid" aria-label="JSON Safety Limits Compactor and Provider HTTP Envelope Exporter">
+      <!-- Left Lab: JSON Safety Limits & Schema-Preserving Compactor (`ctxpack json`) -->
+      <div id="json-limits-lab-card" class="card lab-card">
+        <div class="lab-header">
+          <div>
+            <div class="lab-title-row">
+              <h2 class="pane-heading">JSON Limits &amp; Schema-Preserving Compactor (`ctxpack json`)</h2>
+              <span id="json-savings-badge" class="savings-pill">-96.0% tok</span>
+            </div>
+            <p class="matrix-subtitle">
+              Iterative non-recursive depth/byte guard + float-vector collapsing, heterogeneous array sampling, OpenAPI priority-key retention &amp; secret redaction.
+            </p>
+          </div>
+        </div>
+
+        <div id="json-lab-presets" class="pill-row" role="group" aria-label="Sample JSON Compaction Presets">
+          <button type="button" class="model-pill active" data-json-preset="rag-vector">
+            1,536-Float RAG Embedding
+          </button>
+          <button type="button" class="model-pill" data-json-preset="api-array">
+            200-Item Heterogeneous Array
+          </button>
+          <button type="button" class="model-pill" data-json-preset="openapi-wide">
+            Wide OpenAPI 3.1 Spec
+          </button>
+          <button type="button" class="model-pill" data-json-preset="depth-bomb">
+            Test 64-Deep [[[[ Bomb (422)
+          </button>
+        </div>
+
+        <div class="json-controls-grid">
+          <label class="json-ctrl">
+            <span>Max Array Items</span>
+            <input type="number" id="json-max-items" class="compact-num-input" min="1" max="100" value="4" />
+          </label>
+          <label class="json-ctrl">
+            <span>Max Nesting Depth</span>
+            <input type="number" id="json-max-depth" class="compact-num-input" min="2" max="128" value="16" />
+          </label>
+          <label class="json-ctrl">
+            <span>Max Object Keys</span>
+            <input type="number" id="json-max-keys" class="compact-num-input" min="3" max="200" value="14" />
+          </label>
+          <label class="json-ctrl">
+            <span>Max String Chars</span>
+            <input type="number" id="json-max-str" class="compact-num-input" min="32" max="2000" value="140" />
+          </label>
+        </div>
+
+        <div class="toggles-row">
+          <label class="toggle-chip" for="json-collapse-vectors">
+            <input type="checkbox" id="json-collapse-vectors" checked />
+            <span>Collapse Float Vectors (&ge;24)</span>
+          </label>
+          <label class="toggle-chip" for="json-redact-secrets">
+            <input type="checkbox" id="json-redact-secrets" checked />
+            <span>Redact Secrets &amp; URL Tokens</span>
+          </label>
+          <label class="toggle-chip" for="json-strict-depth-reject" title="Reject payloads exceeding Max Nesting Depth with HTTP 422 before JSON.parse">
+            <input type="checkbox" id="json-strict-depth-reject" checked />
+            <span>Hard 422 Depth Guard</span>
+          </label>
+        </div>
+
+        <div class="json-split-editors">
+          <div class="editor-col">
+            <div class="editor-head">
+              <label for="json-lab-input" class="dep-heading">Raw JSON Input</label>
+              <span id="json-before-stats" class="micro-badge subtle">0 tok</span>
+            </div>
+            <textarea
+              id="json-lab-input"
+              class="lab-editor"
+              rows="9"
+              spellcheck="false"
+              aria-label="Raw JSON payload to validate and compact"
+            ></textarea>
+          </div>
+
+          <div class="editor-col">
+            <div class="editor-head">
+              <span class="dep-heading">Compacted Valid JSON Output</span>
+              <div class="editor-head-right">
+                <span id="json-after-stats" class="micro-badge">0 tok</span>
+                <button type="button" id="copy-compacted-json-btn" class="btn btn-xs btn-ghost">Copy JSON</button>
+              </div>
+            </div>
+            <pre id="json-lab-output" class="lab-output" tabindex="0"></pre>
+          </div>
+        </div>
+
+        <div id="json-guard-alert" class="import-error-msg" hidden role="alert"></div>
+
+        <div class="cli-bar compact-cli">
+          <div class="cli-code-wrap">
+            <span class="cli-prompt" aria-hidden="true">$</span>
+            <code id="json-cli-command" class="cli-command-text">ctxpack json payload.json --max-depth 16 --max-items 4 --max-keys 14 --max-str 140 -o compact.json</code>
+          </div>
+          <button type="button" id="copy-json-cli-btn" class="btn btn-xs btn-primary">Copy JSON CLI</button>
+        </div>
+      </div>
+
+      <!-- Right Lab: Provider HTTP API Envelope Exporter (`--envelope openai|anthropic|gemini`) -->
+      <div id="envelope-lab-card" class="card lab-card">
+        <div class="lab-header">
+          <div>
+            <div class="lab-title-row">
+              <h2 class="pane-heading">Provider HTTP API Envelope Generator (`--envelope`)</h2>
+              <span id="envelope-size-badge" class="micro-badge">10 MB Guard OK</span>
+            </div>
+            <p class="matrix-subtitle">
+              Exports ready-to-POST LLM HTTP JSON request bodies or shell-safe <code>curl</code> commands with Anthropic <code>cache_control: ephemeral</code> 2-block prefix splitting.
+            </p>
+          </div>
+        </div>
+
+        <div class="envelope-toolbar">
+          <div id="envelope-provider-pills" class="pill-row" role="group" aria-label="LLM HTTP API Provider">
+            <button type="button" class="model-pill active" data-provider="anthropic">
+              Anthropic (/v1/messages + cache_control)
+            </button>
+            <button type="button" class="model-pill" data-provider="openai">
+              OpenAI (/v1/chat/completions)
+            </button>
+            <button type="button" class="model-pill" data-provider="gemini">
+              Gemini (generateContent)
+            </button>
+          </div>
+
+          <div class="mini-seg" role="group" aria-label="Envelope Output Mode">
+            <button type="button" id="env-fmt-json" class="mini-seg-btn active">JSON Body</button>
+            <button type="button" id="env-fmt-curl" class="mini-seg-btn">cURL Snippet</button>
+          </div>
+        </div>
+
+        <div class="envelope-prompt-row">
+          <label for="envelope-prompt-input" class="dep-heading">User Task Prompt</label>
+          <input
+            type="text"
+            id="envelope-prompt-input"
+            class="bm25-query-input"
+            value="Analyze this repository context and review key architectural invariants."
+          />
+        </div>
+
+        <div id="envelope-cache-callout" class="kv-pipeline-strip">
+          <span class="kv-tag">CACHE SPLIT</span>
+          <span id="envelope-cache-detail" class="kv-telemetry-text"></span>
+        </div>
+
+        <pre id="envelope-output-pre" class="lab-output envelope-pre" tabindex="0"></pre>
+
+        <div class="cli-bar compact-cli">
+          <div class="cli-code-wrap">
+            <span class="cli-prompt" aria-hidden="true">$</span>
+            <code id="envelope-cli-command" class="cli-command-text">ctxpack bundle . --window 128k --auto-skeleton --kv-cache --envelope anthropic -o payload.json</code>
+          </div>
+          <div class="cli-actions">
+            <button type="button" id="copy-envelope-btn" class="btn btn-xs btn-accent">Copy Payload</button>
+            <button type="button" id="copy-envelope-cli-btn" class="btn btn-xs btn-primary">Copy CLI</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 4: CROSS-MODEL CONTEXT WINDOW EVALUATION MATRIX -->
     <section class="card models-matrix-card" aria-label="Cross-Model Context Window Evaluation Matrix">
       <div class="matrix-header">
         <div>
@@ -542,10 +757,10 @@
   <footer class="studio-footer">
     <div class="footer-inner">
       <span>
-        <strong>ctxpack v1.0.0</strong> &mdash; Zero-dependency Python Context Window Engineering Suite &amp; MCP Server
+        <strong>ctxpack v1.2.0</strong> &mdash; Zero-dependency Python Context Window Engineering Suite, JSON Compactor &amp; HTTP/MCP Server
       </span>
       <span>
-        Strict CSP (<code>connect-src 'none'</code>) &middot; Repository source &amp; JSON profiles never leave your browser.
+        Strict CSP (<code>connect-src 'self'</code>) &middot; Zero external CDNs &middot; Source &amp; JSON never leave your machine.
       </span>
     </div>
   </footer>
@@ -564,7 +779,7 @@
         <div>
           <h2 id="import-modal-title" class="modal-title">Import Local Repository JSON (`ctxpack`)</h2>
           <p class="modal-subtitle">
-            Visualize your own codebase offline by importing output from <code>ctxpack tree --json</code> or <code>ctxpack bundle --format json</code>.
+            Visualize your own codebase offline by importing output from <code>ctxpack tree --json</code>, <code>ctxpack bundle --format json</code>, or connect live via <code>ctxpack serve</code>.
           </p>
         </div>
         <button type="button" id="import-close-x" class="modal-close-btn" aria-label="Close modal">&times;</button>
@@ -578,6 +793,10 @@
         <div class="tip-row">
           <span class="tip-tag">Full Graph + Code</span>
           <code>ctxpack bundle . --format json &gt; bundle.json</code>
+        </div>
+        <div class="tip-row">
+          <span class="tip-tag">Live Local Server</span>
+          <code>ctxpack serve . --port 8765</code>
         </div>
       </div>
 

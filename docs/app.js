@@ -4,6 +4,7 @@
   const SVG_NS = "http://www.w3.org/2000/svg";
   const TREEMAP_WIDTH = 960;
   const TREEMAP_HEIGHT = 540;
+  const MAX_ENVELOPE_BYTES = 10485760;
 
   const MODEL_PRESETS = [
     {
@@ -65,6 +66,7 @@
     "__main__.py",
     "cli.py",
     "packer.py",
+    "http_server.py",
     "main.py",
     "app.py",
     "server.py",
@@ -87,7 +89,27 @@
     "Java",
     "C++",
     "C",
+    "JSON",
+    "YAML",
+    "SQL",
   ]);
+
+  const PRIORITY_JSON_KEYS = [
+    "openapi",
+    "info",
+    "id",
+    "name",
+    "type",
+    "title",
+    "status",
+    "error",
+    "message",
+    "schema",
+    "paths",
+    "components",
+    "properties",
+    "required",
+  ];
 
   const LANG_PALETTE = {
     Python: { fill: "#2563eb", skelFill: "#1d448f", accent: "#60a5fa" },
@@ -104,6 +126,22 @@
       return LANG_PALETTE[language];
     }
     return LANG_PALETTE.Docs;
+  }
+
+  function estimateApproxTokens(text) {
+    if (!text) return 0;
+    const str = String(text);
+    const punctMatches = str.match(/[{}[\](),:;<>="']/g);
+    const punctCount = punctMatches ? punctMatches.length : 0;
+    return Math.max(1, Math.ceil((str.length + punctCount * 0.45) / 3.8));
+  }
+
+  function utf8ByteLength(text) {
+    const str = String(text || "");
+    if (typeof TextEncoder !== "undefined") {
+      return new TextEncoder().encode(str).length;
+    }
+    return Buffer.byteLength(str, "utf8");
   }
 
   function makeRepoFile(path, language, fullTokens, skelRatio, imports, symbols) {
@@ -128,38 +166,83 @@
     ctxpack: {
       id: "ctxpack",
       name: "ctxpack",
-      title: "ctxpack v1.0 (Python Context Engine)",
+      title: "ctxpack v1.2 (Python Context Engine)",
+      queryPresets: [
+        "json depth limit http server",
+        "pagerank blast radius slice",
+        "bm25 query anthropic envelope",
+        "ssrf redirect fetch redactor",
+      ],
       files: [
-        makeRepoFile("README.md", "Markdown", 2640, 1.0, [], ["Architecture", "CLI Subcommands", "MCP Config"]),
-        makeRepoFile("pyproject.toml", "TOML", 460, 1.0, [], ["project", "project.scripts", "tool.ctxpack"]),
-        makeRepoFile(".ctxpack.toml", "TOML", 310, 1.0, [], ["profiles.review", "profiles.debug"]),
-        makeRepoFile(".github/workflows/ci.yml", "YAML", 490, 1.0, [], ["jobs.test", "matrix.python-version"]),
-        makeRepoFile("src/ctxpack/__init__.py", "Python", 420, 0.45, [
+        makeRepoFile("README.md", "Markdown", 2960, 1.0, [], ["Architecture", "14 CLI Subcommands", "HTTP & MCP"]),
+        makeRepoFile("pyproject.toml", "TOML", 480, 1.0, [], ["project", "project.scripts", "tool.ctxpack"]),
+        makeRepoFile(".ctxpack.toml", "TOML", 350, 1.0, [], ["json_limits", "http", "profiles.review"]),
+        makeRepoFile(".github/workflows/ci.yml", "YAML", 540, 1.0, [], ["jobs.test", "matrix.python-version"]),
+        makeRepoFile("src/ctxpack/__init__.py", "Python", 510, 0.45, [
           "src/ctxpack/packer.py",
           "src/ctxpack/skeleton.py",
           "src/ctxpack/graph.py",
           "src/ctxpack/models.py",
           "src/ctxpack/chunker.py",
+          "src/ctxpack/json_limits.py",
+          "src/ctxpack/http_server.py",
+          "src/ctxpack/ranker.py",
+          "src/ctxpack/envelopes.py",
         ], ["__version__", "__all__"]),
         makeRepoFile("src/ctxpack/__main__.py", "Python", 140, 0.6, ["src/ctxpack/cli.py"], ["main"]),
         makeRepoFile("src/ctxpack/scanner.py", "Python", 2480, 0.25, [], ["ScanOptions", "ScannedFile", "scan_repository"]),
         makeRepoFile("src/ctxpack/tokenizer.py", "Python", 1960, 0.27, ["src/ctxpack/scanner.py"], ["TokenProfile", "estimate_tokens", "profile_files"]),
         makeRepoFile("src/ctxpack/redactor.py", "Python", 2340, 0.24, ["src/ctxpack/scanner.py"], ["SecretFinding", "redact_secrets", "audit_files_for_secrets"]),
-        makeRepoFile("src/ctxpack/skeleton.py", "Python", 4620, 0.22, ["src/ctxpack/tokenizer.py"], ["SkeletonResult", "skeletonize", "supports_skeleton"]),
-        makeRepoFile("src/ctxpack/config.py", "Python", 1840, 0.26, [], ["CtxpackConfig", "load_config", "resolve_profile"]),
+        makeRepoFile("src/ctxpack/json_limits.py", "Python", 3460, 0.24, [
+          "src/ctxpack/tokenizer.py",
+          "src/ctxpack/redactor.py",
+        ], ["JsonLimits", "JsonLimitExceededError", "validate_json_structure", "parse_json_bounded", "compact_json_text"]),
+        makeRepoFile("src/ctxpack/data_compact.py", "Python", 2620, 0.25, [
+          "src/ctxpack/tokenizer.py",
+          "src/ctxpack/redactor.py",
+        ], ["DataLimits", "compact_structured_data", "supports_data_compaction"]),
+        makeRepoFile("src/ctxpack/skeleton.py", "Python", 4780, 0.22, [
+          "src/ctxpack/tokenizer.py",
+          "src/ctxpack/json_limits.py",
+          "src/ctxpack/data_compact.py",
+        ], ["SkeletonResult", "skeletonize", "supports_skeleton"]),
+        makeRepoFile("src/ctxpack/config.py", "Python", 1980, 0.26, [], ["CtxpackConfig", "load_config", "resolve_profile"]),
         makeRepoFile("src/ctxpack/graph.py", "Python", 4180, 0.24, ["src/ctxpack/scanner.py"], ["GraphNode", "DependencyGraph", "build_dependency_graph", "slice_around", "render_repo_map"]),
         makeRepoFile("src/ctxpack/models.py", "Python", 2890, 0.26, [
           "src/ctxpack/packer.py",
           "src/ctxpack/tokenizer.py",
         ], ["ModelWindowProfile", "compute_window_budget", "evaluate_window_fill", "order_entries_for_kv_cache"]),
-        makeRepoFile("src/ctxpack/packer.py", "Python", 5120, 0.23, [
+        makeRepoFile("src/ctxpack/packer.py", "Python", 5280, 0.23, [
           "src/ctxpack/scanner.py",
           "src/ctxpack/skeleton.py",
           "src/ctxpack/tokenizer.py",
           "src/ctxpack/redactor.py",
           "src/ctxpack/graph.py",
           "src/ctxpack/models.py",
+          "src/ctxpack/json_limits.py",
         ], ["PackOptions", "PackedEntry", "PackResult", "compute_file_priority", "pack_files", "pack_repository"]),
+        makeRepoFile("src/ctxpack/ranker.py", "Python", 2940, 0.24, [
+          "src/ctxpack/scanner.py",
+          "src/ctxpack/graph.py",
+          "src/ctxpack/skeleton.py",
+          "src/ctxpack/packer.py",
+        ], ["RankedFileHit", "rank_files_for_query", "pack_query_context"]),
+        makeRepoFile("src/ctxpack/envelopes.py", "Python", 2320, 0.25, [
+          "src/ctxpack/packer.py",
+        ], ["EnvelopeLimits", "build_http_envelope", "render_http_envelope"]),
+        makeRepoFile("src/ctxpack/http_fetch.py", "Python", 3580, 0.24, [
+          "src/ctxpack/scanner.py",
+          "src/ctxpack/redactor.py",
+          "src/ctxpack/packer.py",
+          "src/ctxpack/json_limits.py",
+        ], ["HttpFetchLimits", "validate_url_target", "html_to_markdown", "fetch_url_context", "pack_urls"]),
+        makeRepoFile("src/ctxpack/http_server.py", "Python", 4640, 0.23, [
+          "src/ctxpack/packer.py",
+          "src/ctxpack/graph.py",
+          "src/ctxpack/json_limits.py",
+          "src/ctxpack/mcp_server.py",
+          "src/ctxpack/models.py",
+        ], ["HttpServerLimits", "CtxpackHTTPServer", "create_http_server", "run_http_server"]),
         makeRepoFile("src/ctxpack/chunker.py", "Python", 3150, 0.24, [
           "src/ctxpack/scanner.py",
           "src/ctxpack/packer.py",
@@ -170,19 +253,20 @@
           "src/ctxpack/scanner.py",
           "src/ctxpack/skeleton.py",
           "src/ctxpack/redactor.py",
-        ], ["DiffHunk", "EnclosingSymbol", "pack_git_diff", "compute_git_hotspots"]),
+        ], ["DiffHunk", "FileDiff", "build_diff_bundle", "compute_git_hotspots"]),
         makeRepoFile("src/ctxpack/trace.py", "Python", 3080, 0.24, [
           "src/ctxpack/scanner.py",
           "src/ctxpack/skeleton.py",
           "src/ctxpack/graph.py",
-        ], ["TraceFrame", "ParsedTrace", "parse_stack_trace", "pack_trace_context"]),
-        makeRepoFile("src/ctxpack/mcp_server.py", "Python", 3260, 0.25, [
+        ], ["TraceFrame", "parse_trace_frames", "pack_trace_from_repo"]),
+        makeRepoFile("src/ctxpack/mcp_server.py", "Python", 3620, 0.24, [
           "src/ctxpack/packer.py",
           "src/ctxpack/graph.py",
           "src/ctxpack/trace.py",
+          "src/ctxpack/git_ctx.py",
           "src/ctxpack/models.py",
-        ], ["McpStdioServer", "handle_jsonrpc_request", "serve_mcp_stdio"]),
-        makeRepoFile("src/ctxpack/cli.py", "Python", 4350, 0.24, [
+        ], ["McpJsonLimits", "CtxpackMcpServer", "serve_stdio"]),
+        makeRepoFile("src/ctxpack/cli.py", "Python", 4950, 0.23, [
           "src/ctxpack/config.py",
           "src/ctxpack/packer.py",
           "src/ctxpack/graph.py",
@@ -191,22 +275,24 @@
           "src/ctxpack/models.py",
           "src/ctxpack/chunker.py",
           "src/ctxpack/mcp_server.py",
-          "src/ctxpack/redactor.py",
-          "src/ctxpack/scanner.py",
-          "src/ctxpack/tokenizer.py",
+          "src/ctxpack/json_limits.py",
+          "src/ctxpack/http_fetch.py",
+          "src/ctxpack/http_server.py",
+          "src/ctxpack/ranker.py",
+          "src/ctxpack/envelopes.py",
         ], ["build_parser", "render_tree_report", "main"]),
-        makeRepoFile("tests/test_packer_and_cli.py", "Python", 2680, 0.21, [
+        makeRepoFile("tests/test_packer_and_cli.py", "Python", 2880, 0.21, [
           "src/ctxpack/cli.py",
           "src/ctxpack/packer.py",
         ], ["TestPackerAndCli"]),
-        makeRepoFile("tests/test_graph.py", "Python", 1950, 0.21, ["src/ctxpack/graph.py"], ["TestDependencyGraph"]),
-        makeRepoFile("tests/test_models_and_chunker.py", "Python", 1890, 0.21, [
-          "src/ctxpack/models.py",
-          "src/ctxpack/chunker.py",
-        ], ["TestModelsAndChunker"]),
-        makeRepoFile("tests/test_git_ctx.py", "Python", 1620, 0.21, ["src/ctxpack/git_ctx.py"], ["TestGitDiffContext"]),
-        makeRepoFile("tests/test_trace.py", "Python", 1580, 0.21, ["src/ctxpack/trace.py"], ["TestStackTracePacker"]),
-        makeRepoFile("tests/test_mcp_server.py", "Python", 1540, 0.22, ["src/ctxpack/mcp_server.py"], ["TestMcpServer"]),
+        makeRepoFile("tests/test_json_limits.py", "Python", 2140, 0.21, ["src/ctxpack/json_limits.py"], ["TestJsonLimits"]),
+        makeRepoFile("tests/test_http_server.py", "Python", 2360, 0.21, ["src/ctxpack/http_server.py"], ["TestHttpServer"]),
+        makeRepoFile("tests/test_http_fetch.py", "Python", 2120, 0.21, ["src/ctxpack/http_fetch.py"], ["TestHttpFetchSsrf"]),
+        makeRepoFile("tests/test_query_data_envelopes.py", "Python", 2240, 0.21, [
+          "src/ctxpack/ranker.py",
+          "src/ctxpack/data_compact.py",
+          "src/ctxpack/envelopes.py",
+        ], ["TestQueryRankerAndEnvelopes"]),
       ],
     },
 
@@ -214,11 +300,16 @@
       id: "polyglot",
       name: "fincore-monorepo",
       title: "Polyglot Microservices Monorepo (TS + Go + C#)",
+      queryPresets: [
+        "fraud velocity risk scoring",
+        "double entry journal wal",
+        "jwt jwks rate limiter gateway",
+      ],
       files: [
         makeRepoFile("README.md", "Markdown", 3100, 1.0, [], ["System Topology", "SLO Contracts"]),
         makeRepoFile("package.json", "JSON", 620, 1.0, [], ["workspaces", "scripts"]),
         makeRepoFile("go.mod", "Text", 340, 1.0, [], ["module github.com/fincore/ledger"]),
-        makeRepoFile("deploy/k8s-mesh.yaml", "YAML", 2450, 1.0, [], ["GatewayDeployment", "LedgerStatefulSet"]),
+        makeRepoFile("deploy/k8s-mesh.yaml", "YAML", 2450, 0.35, [], ["GatewayDeployment", "LedgerStatefulSet"]),
         makeRepoFile("packages/contracts/ledger_rpc.ts", "TypeScript", 4200, 0.28, [], ["LedgerTransferReq", "PostingReceipt", "IdempotencyHeader"]),
         makeRepoFile("packages/contracts/telemetry.ts", "TypeScript", 3100, 0.27, [], ["SpanContext", "emitAuditEvent"]),
         makeRepoFile("services/gateway-ts/src/index.ts", "TypeScript", 4600, 0.25, [
@@ -285,6 +376,11 @@
       id: "saas",
       name: "orbitcloud-saas",
       title: "Large Full-Stack SaaS (340K -> 128K Auto-Skeleton Fit)",
+      queryPresets: [
+        "hnsw simd bm25 hybrid search",
+        "stripe billing usage metering",
+        "saml rbac tenant shard isolation",
+      ],
       files: [
         makeRepoFile("README.md", "Markdown", 3800, 1.0, [], ["Architecture", "Multi-Region Tenancy"]),
         makeRepoFile("pyproject.toml", "TOML", 750, 1.0, [], ["project", "dependencies"]),
@@ -357,7 +453,7 @@
         ], ["HnswGraph", "search_layer", "insert_vector"]),
         makeRepoFile("engine/indexer-rs/src/bm25.rs", "Rust", 15400, 0.21, [], ["InvertedIndex", "score_bm25_wand"]),
         makeRepoFile("engine/indexer-rs/src/simd_dist.rs", "Rust", 11800, 0.21, [], ["cosine_f32x8", "dot_product_avx2"]),
-        makeRepoFile("infra/migrations/0042_sharded_ledger.sql", "SQL", 6200, 1.0, [], [" billing_events_partitioned"]),
+        makeRepoFile("infra/migrations/0042_sharded_ledger.sql", "SQL", 6200, 0.28, [], ["billing_events_partitioned"]),
         makeRepoFile("tests/backend/test_billing_reconcile.py", "Python", 17400, 0.19, [
           "backend/api/billing_engine.py",
         ], ["TestBillingReconciliation"]),
@@ -505,7 +601,154 @@
   }
 
   /* =========================================================================
-   * 2. SQUARIFIED TREEMAP LAYOUT (Bruls, Huizing, van Wijk 2000)
+   * 2. OKAPI BM25 + SUBWORD + 1-HOP GRAPH QUERY RANKER (`ctxpack query`)
+   * ========================================================================= */
+  const QUERY_STOPWORDS = new Set([
+    "the", "and", "for", "with", "from", "into", "that", "this", "how", "where", "when", "are", "in", "to", "of", "on",
+  ]);
+
+  function normalizeSubword(word) {
+    let w = word.toLowerCase();
+    if (w.length >= 6 && w.endsWith("ing")) w = w.slice(0, -3);
+    else if (w.length >= 5 && w.endsWith("ed")) w = w.slice(0, -2);
+    else if (w.length >= 5 && w.endsWith("es")) w = w.slice(0, -2);
+    else if (w.length >= 5 && w.endsWith("er")) w = w.slice(0, -2);
+    else if (w.length >= 4 && w.endsWith("s") && !w.endsWith("ss")) w = w.slice(0, -1);
+    return w;
+  }
+
+  function tokenizeQueryTerms(rawText) {
+    if (!rawText || typeof rawText !== "string") return [];
+    const expanded = rawText
+      .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+      .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+      .replace(/[^A-Za-z0-9]+/g, " ");
+
+    const out = [];
+    for (const part of expanded.split(/\s+/)) {
+      if (!part) continue;
+      const norm = normalizeSubword(part);
+      if (norm.length >= 2 && !QUERY_STOPWORDS.has(norm)) {
+        out.push(norm);
+      }
+    }
+    return out;
+  }
+
+  function rankFilesForQuery(query, files, graph) {
+    const queryTerms = Array.from(new Set(tokenizeQueryTerms(query)));
+    if (queryTerms.length === 0 || !files || files.length === 0) {
+      return [];
+    }
+
+    const nDocs = files.length;
+    const docInfos = [];
+    const dfByTerm = new Map();
+
+    for (const file of files) {
+      const pathTerms = tokenizeQueryTerms(file.path);
+      const symTerms = tokenizeQueryTerms((file.symbols || []).join(" "));
+      const bodyTerms = tokenizeQueryTerms(
+        (file.language || "") +
+          " " +
+          (file.customFullPreview || "") +
+          " " +
+          (file.customSkelPreview || "")
+      );
+      const allTerms = pathTerms.concat(symTerms, bodyTerms);
+
+      const tf = new Map();
+      for (const t of allTerms) {
+        tf.set(t, (tf.get(t) || 0) + 1);
+      }
+      const pathSet = new Set(pathTerms);
+      const symSet = new Set(symTerms);
+
+      for (const uniqueTerm of tf.keys()) {
+        dfByTerm.set(uniqueTerm, (dfByTerm.get(uniqueTerm) || 0) + 1);
+      }
+
+      docInfos.push({
+        file: file,
+        length: Math.max(4, allTerms.length),
+        tf: tf,
+        pathSet: pathSet,
+        symSet: symSet,
+      });
+    }
+
+    const avgDl = docInfos.reduce((acc, d) => acc + d.length, 0) / Math.max(1, nDocs);
+    const k1 = 1.5;
+    const b = 0.75;
+
+    const rawBm25ByPath = new Map();
+    const matchedTermsByPath = new Map();
+
+    for (const doc of docInfos) {
+      let score = 0;
+      const matched = [];
+      for (const qTerm of queryTerms) {
+        const freq = doc.tf.get(qTerm) || 0;
+        if (freq <= 0) continue;
+        matched.push(qTerm);
+
+        const df = dfByTerm.get(qTerm) || 0;
+        const idf = Math.log(1 + (nDocs - df + 0.5) / (df + 0.5));
+        const tfNorm =
+          (freq * (k1 + 1)) / (freq + k1 * (1 - b + b * (doc.length / Math.max(1, avgDl))));
+        let termScore = idf * tfNorm;
+        if (doc.pathSet.has(qTerm)) termScore *= 3.5;
+        if (doc.symSet.has(qTerm)) termScore *= 2.5;
+        score += termScore;
+      }
+
+      rawBm25ByPath.set(doc.file.path, score);
+      matchedTermsByPath.set(doc.file.path, matched);
+    }
+
+    const hits = [];
+    for (const file of files) {
+      const bm25 = rawBm25ByPath.get(file.path) || 0;
+      let graphBoost = 0;
+      const node = graph && graph.nodes ? graph.nodes[file.path] : null;
+      if (node) {
+        const neighbors = node.imports.concat(node.importedBy);
+        let bestNeighbor = 0;
+        let sumNeighbors = 0;
+        for (const nb of neighbors) {
+          const nbScore = rawBm25ByPath.get(nb) || 0;
+          if (nbScore > bestNeighbor) bestNeighbor = nbScore;
+          sumNeighbors += nbScore;
+        }
+        if (bestNeighbor > 0) {
+          graphBoost = 0.35 * bestNeighbor + 0.08 * Math.max(0, sumNeighbors - bestNeighbor);
+        }
+      }
+
+      const prTie = node ? node.pagerank * 0.25 : 0;
+      const totalScore = bm25 + graphBoost + (bm25 > 0 || graphBoost > 0 ? prTie : 0);
+      if (totalScore > 0.01) {
+        hits.push({
+          path: file.path,
+          language: file.language,
+          score: Math.round(totalScore * 1000) / 1000,
+          bm25Score: Math.round(bm25 * 1000) / 1000,
+          graphBoost: Math.round(graphBoost * 1000) / 1000,
+          matchedTerms: matchedTermsByPath.get(file.path) || [],
+          isDirectMatch: bm25 > 0,
+        });
+      }
+    }
+
+    hits.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      return a.path.localeCompare(b.path);
+    });
+    return hits;
+  }
+
+  /* =========================================================================
+   * 3. SQUARIFIED TREEMAP LAYOUT (Bruls, Huizing, van Wijk 2000)
    * ========================================================================= */
   function worstAspectRatio(rowAreas, sideLength) {
     if (rowAreas.length === 0 || sideLength <= 0) {
@@ -625,7 +868,7 @@
   }
 
   /* =========================================================================
-   * 3. CONTEXT WINDOW PACKING & KV-CACHE PREFIX SIMULATOR
+   * 4. CONTEXT WINDOW PACKING & KV-CACHE PREFIX SIMULATOR
    * ========================================================================= */
   function isTierZeroManifest(relPath) {
     const parts = relPath.split("/");
@@ -679,10 +922,22 @@
     const focusTarget = config.focusTarget || null;
     const sliceHops = Number(config.sliceHops) || 2;
     const sliceDir = config.sliceDir || "both";
+    const taskQuery = (config.taskQuery || "").trim();
 
     const sliceMap = focusTarget
       ? sliceAround(graph, focusTarget, sliceHops, sliceDir)
       : null;
+
+    const queryHitsList = taskQuery
+      ? rankFilesForQuery(taskQuery, repo.files, graph)
+      : [];
+    const queryHitByPath = new Map();
+    let maxQueryScore = 0;
+    queryHitsList.forEach((h, idx) => {
+      h.rank = idx + 1;
+      queryHitByPath.set(h.path, h);
+      if (h.score > maxQueryScore) maxQueryScore = h.score;
+    });
 
     const baseFramingTokens = 380;
     const repoMapTokens = includeRepoMap
@@ -730,6 +985,13 @@
         else if (sliceInfo.distance === 2) priority += 90;
         else priority += 45;
       }
+
+      const qHit = queryHitByPath.get(f.path) || null;
+      if (qHit && maxQueryScore > 0) {
+        const normQ = qHit.score / maxQueryScore;
+        priority += qHit.isDirectMatch ? 120 + normQ * 220 : 48 + normQ * 85;
+      }
+
       if (pinnedPaths.has(f.path)) {
         priority += 1000;
       }
@@ -739,6 +1001,7 @@
         priority: Math.round(priority * 100) / 100,
         pinned: pinnedPaths.has(f.path),
         sliceInfo: sliceInfo,
+        queryHit: qHit,
       });
     }
 
@@ -750,7 +1013,6 @@
     const selectedModes = new Map();
     let usedFileTokens = 0;
 
-    // Step 0: Honor user-pinned full files unconditionally so pin intent is always respected
     for (const c of candidates) {
       if (c.pinned) {
         selectedModes.set(c.file.path, "full");
@@ -778,7 +1040,6 @@
         }
       }
     } else {
-      // 3-Phase Auto-Skeleton Fit mirroring src/ctxpack/packer.py
       const allFullCost = unpinned.reduce(
         (acc, c) => acc + c.file.fullTokens + perFileWrap,
         usedFileTokens
@@ -804,7 +1065,6 @@
 
         const floorCap = Math.max(usedFileTokens, fileBudget - topUpgradeHeadroom);
 
-        // Phase 1: Pack maximum architectural coverage as skeletons
         for (const c of unpinned) {
           const minMode = c.file.canSkeletonize ? "skeleton" : "full";
           const minCost =
@@ -815,7 +1075,6 @@
           }
         }
 
-        // Phase 2: Upgrade highest-priority hubs from skeleton -> full
         for (const c of unpinned) {
           if (selectedModes.get(c.file.path) === "skeleton") {
             const delta = c.file.fullTokens - c.file.skelTokens;
@@ -826,7 +1085,6 @@
           }
         }
 
-        // Phase 3: Fill remaining budget slack with additional skeletons
         for (const c of unpinned) {
           if (!selectedModes.has(c.file.path)) {
             const minMode = c.file.canSkeletonize ? "skeleton" : "full";
@@ -864,6 +1122,7 @@
           tier: tier,
           pinned: c.pinned,
           sliceInfo: c.sliceInfo,
+          queryHit: c.queryHit,
         });
       } else {
         budgetOmittedCount += 1;
@@ -872,7 +1131,6 @@
       }
     }
 
-    // Order entries: KV-Cache 3-Tier Prefix vs Priority Descending
     const orderedEntries = packedEntries.slice();
     if (kvCacheOrder) {
       orderedEntries.sort((a, b) => {
@@ -922,7 +1180,6 @@
     const hardWindowOverflow = Math.max(0, totalUsedInput + reserveOutput - contextWindow);
     const slackTokens = Math.max(0, contextWindow - totalUsedInput - reserveOutput);
 
-    // Estimated multi-turn KV-cache prefix hit rate across iterative edits to active focal files
     const stablePrefixTokens = prefixSegmentTokens + skelSegmentTokens + Math.round(fullSegmentTokens * 0.42);
     const orderedKvHitPct = totalUsedInput > 0
       ? Math.min(96.5, Math.max(38.0, (stablePrefixTokens / totalUsedInput) * 100))
@@ -959,6 +1216,8 @@
       entryByPath: entryByPath,
       omittedReasonByPath: omittedReasonByPath,
       sliceMap: sliceMap,
+      queryHits: queryHitsList,
+      queryHitByPath: queryHitByPath,
       fullCount: fullCount,
       skeletonCount: skeletonCount,
       tier0Count: tier0Count,
@@ -974,7 +1233,741 @@
   }
 
   /* =========================================================================
-   * 4. CLI COMMAND GENERATOR & REAL CTXPACK JSON IMPORTER
+   * 5. ITERATIVE JSON SAFETY LIMITS & SCHEMA-PRESERVING COMPACTOR (`ctxpack json`)
+   * ========================================================================= */
+  function makeJsonLimitError(limitKind, limitValue, actualValue, httpStatus, detail) {
+    const err = new Error(detail);
+    err.limitKind = limitKind;
+    err.limitValue = limitValue;
+    err.actualValue = actualValue;
+    err.httpStatus = httpStatus;
+    return err;
+  }
+
+  function validateJsonStructureJs(rawText, limits) {
+    const opts = limits || {};
+    const maxBytes = Number(opts.maxBytes) || 2097152;
+    const maxDepth = Number(opts.maxDepth) || 32;
+    const maxTotalNodes = Number(opts.maxTotalNodes) || 50000;
+
+    const str = String(rawText == null ? "" : rawText);
+    const byteLen = utf8ByteLength(str);
+    if (byteLen > maxBytes) {
+      throw makeJsonLimitError(
+        "max_bytes",
+        maxBytes,
+        byteLen,
+        413,
+        "HTTP 413 Payload Too Large: JSON byte length " + byteLen + " exceeds max_bytes=" + maxBytes
+      );
+    }
+
+    const clean = str.charCodeAt(0) === 0xfeff ? str.slice(1) : str;
+    let inString = false;
+    let escaped = false;
+    let depth = 0;
+    let observedMaxDepth = 0;
+    let estimatedNodes = 0;
+    let expectingScalar = true;
+
+    for (let i = 0; i < clean.length; i += 1) {
+      const ch = clean.charAt(i);
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === "\\") {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+
+      if (ch === '"') {
+        inString = true;
+        if (expectingScalar) {
+          estimatedNodes += 1;
+          expectingScalar = false;
+          if (estimatedNodes > maxTotalNodes) {
+            throw makeJsonLimitError(
+              "max_total_nodes",
+              maxTotalNodes,
+              estimatedNodes,
+              422,
+              "HTTP 422 Unprocessable Entity: JSON node count exceeded max_total_nodes=" + maxTotalNodes
+            );
+          }
+        }
+      } else if (ch === "{" || ch === "[") {
+        depth += 1;
+        if (depth > observedMaxDepth) {
+          observedMaxDepth = depth;
+        }
+        if (depth > maxDepth) {
+          throw makeJsonLimitError(
+            "max_depth",
+            maxDepth,
+            depth,
+            422,
+            "HTTP 422 Unprocessable Entity: JSON nesting depth " + depth + " exceeds max_depth=" + maxDepth
+          );
+        }
+        estimatedNodes += 1;
+        if (estimatedNodes > maxTotalNodes) {
+          throw makeJsonLimitError(
+            "max_total_nodes",
+            maxTotalNodes,
+            estimatedNodes,
+            422,
+            "HTTP 422 Unprocessable Entity: JSON node count exceeded max_total_nodes=" + maxTotalNodes
+          );
+        }
+        expectingScalar = true;
+      } else if (ch === "}" || ch === "]") {
+        depth = Math.max(0, depth - 1);
+        expectingScalar = false;
+      } else if (ch === "," || ch === ":") {
+        expectingScalar = true;
+      } else if (ch !== " " && ch !== "\t" && ch !== "\n" && ch !== "\r") {
+        if (expectingScalar) {
+          estimatedNodes += 1;
+          expectingScalar = false;
+          if (estimatedNodes > maxTotalNodes) {
+            throw makeJsonLimitError(
+              "max_total_nodes",
+              maxTotalNodes,
+              estimatedNodes,
+              422,
+              "HTTP 422 Unprocessable Entity: JSON node count exceeded max_total_nodes=" + maxTotalNodes
+            );
+          }
+        }
+      }
+    }
+
+    return {
+      observedMaxDepth: observedMaxDepth,
+      estimatedNodes: estimatedNodes,
+      byteLength: byteLen,
+    };
+  }
+
+  function redactStringSecretsJs(str) {
+    let redactions = 0;
+    let out = str;
+
+    const patterns = [
+      { re: /\bsk-[A-Za-z0-9_-]{16,}\b/g, rep: "[REDACTED:API_KEY]" },
+      { re: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, rep: "[REDACTED:GITHUB_TOKEN]" },
+      { re: /\bAKIA[0-9A-Z]{16}\b/g, rep: "[REDACTED:AWS_KEY]" },
+      { re: /\bBearer\s+[A-Za-z0-9._-]{16,}\b/g, rep: "Bearer [REDACTED:TOKEN]" },
+      {
+        re: /([?&](?:api_key|apikey|token|access_token|client_secret|password|sig)=)[^&\s"']+/gi,
+        rep: "$1[REDACTED]",
+      },
+    ];
+
+    for (const p of patterns) {
+      out = out.replace(p.re, (match, g1) => {
+        redactions += 1;
+        if (p.rep.startsWith("$1") && typeof g1 === "string") {
+          return g1 + "[REDACTED]";
+        }
+        return p.rep;
+      });
+    }
+
+    return { text: out, count: redactions };
+  }
+
+  function inferCompactItemSchema(items) {
+    const sample = items.slice(0, 40);
+    if (sample.length === 0) return "empty";
+    const first = sample[0];
+    if (first && typeof first === "object" && !Array.isArray(first)) {
+      const fieldTypes = {};
+      for (const obj of sample) {
+        if (!obj || typeof obj !== "object" || Array.isArray(obj)) continue;
+        for (const k of Object.keys(obj).slice(0, 12)) {
+          const v = obj[k];
+          const t = v === null ? "null" : Array.isArray(v) ? "array" : typeof v;
+          if (!fieldTypes[k]) fieldTypes[k] = t;
+        }
+      }
+      return fieldTypes;
+    }
+    return Array.isArray(first) ? "array" : typeof first;
+  }
+
+  function compactJsonValueJs(rootValue, limits) {
+    const opts = limits || {};
+    const maxDepth = Math.max(1, Number(opts.maxDepth) || 16);
+    const maxArrayItems = Math.max(1, Number(opts.maxArrayItems) || 10);
+    const maxKeys = Math.max(2, Number(opts.maxKeys) || 100);
+    const maxStringChars = Math.max(24, Number(opts.maxStringChars) || 400);
+    const collapseVectors = opts.collapseVectors !== false;
+    const vectorMinLen = Math.max(8, Number(opts.vectorMinLen) || 24);
+    const shouldRedact = opts.redact !== false;
+
+    const stats = {
+      arraysTruncated: 0,
+      objectsTruncated: 0,
+      stringsTruncated: 0,
+      vectorsCollapsed: 0,
+      depthPruned: 0,
+      redactions: 0,
+    };
+
+    function transform(val, depth) {
+      if (val === null || typeof val === "boolean" || typeof val === "number") {
+        return val;
+      }
+
+      if (typeof val === "string") {
+        let s = val;
+        if (shouldRedact) {
+          const red = redactStringSecretsJs(s);
+          s = red.text;
+          stats.redactions += red.count;
+        }
+        if (/^data:[^;]{1,64};base64,/i.test(s) && s.length > 96) {
+          stats.stringsTruncated += 1;
+          return s.slice(0, 48) + "… [ctxpack: base64 blob " + s.length + " chars]";
+        }
+        if (s.length > maxStringChars) {
+          stats.stringsTruncated += 1;
+          return s.slice(0, maxStringChars) + "… [+" + (s.length - maxStringChars) + " chars]";
+        }
+        return s;
+      }
+
+      if (Array.isArray(val)) {
+        if (
+          collapseVectors &&
+          val.length >= vectorMinLen &&
+          val.every((x) => typeof x === "number" && Number.isFinite(x))
+        ) {
+          let minV = Infinity;
+          let maxV = -Infinity;
+          for (let i = 0; i < val.length; i += 1) {
+            if (val[i] < minV) minV = val[i];
+            if (val[i] > maxV) maxV = val[i];
+          }
+          stats.vectorsCollapsed += 1;
+          return {
+            __ctxpack_vector__: "float[" + val.length + "]",
+            min: Number(minV.toFixed(4)),
+            max: Number(maxV.toFixed(4)),
+            head: val.slice(0, 4).map((x) => Number(x.toFixed(4))),
+          };
+        }
+
+        if (depth >= maxDepth) {
+          stats.depthPruned += 1;
+          return { __ctxpack_max_depth__: "array[" + val.length + "]" };
+        }
+
+        if (val.length <= maxArrayItems) {
+          return val.map((item) => transform(item, depth + 1));
+        }
+
+        stats.arraysTruncated += 1;
+        const selectedIndices = [];
+        const seenShapes = new Set();
+
+        function shapeSig(x) {
+          if (x && typeof x === "object" && !Array.isArray(x)) {
+            return Object.keys(x).sort().join("|");
+          }
+          return typeof x;
+        }
+
+        const headSlots = Math.max(1, maxArrayItems - (maxArrayItems >= 3 ? 2 : 1));
+        for (let i = 0; i < Math.min(headSlots, val.length); i += 1) {
+          selectedIndices.push(i);
+          seenShapes.add(shapeSig(val[i]));
+        }
+
+        // Pull one heterogeneous shape representative if a distinct object schema exists mid-array
+        if (selectedIndices.length < maxArrayItems) {
+          for (let i = headSlots; i < val.length - 1; i += 1) {
+            const sig = shapeSig(val[i]);
+            if (!seenShapes.has(sig)) {
+              selectedIndices.push(i);
+              seenShapes.add(sig);
+              break;
+            }
+          }
+        }
+
+        // Append tail item if slots allow
+        const lastIdx = val.length - 1;
+        if (selectedIndices.length < maxArrayItems && !selectedIndices.includes(lastIdx)) {
+          selectedIndices.push(lastIdx);
+        }
+
+        const outArr = selectedIndices.map((idx) => transform(val[idx], depth + 1));
+        outArr.push({
+          __ctxpack_truncated_items__: val.length - selectedIndices.length,
+          item_schema: inferCompactItemSchema(val),
+        });
+        return outArr;
+      }
+
+      if (typeof val === "object") {
+        const allKeys = Object.keys(val);
+        if (depth >= maxDepth) {
+          stats.depthPruned += 1;
+          return { __ctxpack_max_depth__: "object{" + allKeys.length + "}" };
+        }
+
+        let chosenKeys = allKeys;
+        let omittedKeyCount = 0;
+        if (allKeys.length > maxKeys) {
+          stats.objectsTruncated += 1;
+          const prioRank = new Map();
+          PRIORITY_JSON_KEYS.forEach((k, idx) => prioRank.set(k, idx));
+          const sorted = allKeys.slice().sort((a, b) => {
+            const ra = prioRank.has(a.toLowerCase()) ? prioRank.get(a.toLowerCase()) : 999;
+            const rb = prioRank.has(b.toLowerCase()) ? prioRank.get(b.toLowerCase()) : 999;
+            if (ra !== rb) return ra - rb;
+            return allKeys.indexOf(a) - allKeys.indexOf(b);
+          });
+          chosenKeys = sorted.slice(0, maxKeys);
+          omittedKeyCount = allKeys.length - chosenKeys.length;
+        }
+
+        const outObj = {};
+        for (const k of chosenKeys) {
+          outObj[k] = transform(val[k], depth + 1);
+        }
+        if (omittedKeyCount > 0) {
+          outObj.__ctxpack_truncated_keys__ = omittedKeyCount;
+        }
+        return outObj;
+      }
+
+      return String(val);
+    }
+
+    const compacted = transform(rootValue, 0);
+    return { value: compacted, stats: stats };
+  }
+
+  function compactJsonTextJs(rawText, limits) {
+    const opts = limits || {};
+    const strictDepthGuard = opts.strictDepthReject !== false;
+    const structure = validateJsonStructureJs(rawText, {
+      maxBytes: opts.maxBytes || 2097152,
+      maxDepth: strictDepthGuard ? (Number(opts.maxDepth) || 32) : 256,
+      maxTotalNodes: opts.maxTotalNodes || 50000,
+    });
+
+    const clean = String(rawText).replace(/^\uFEFF/, "");
+    let parsed;
+    try {
+      parsed = JSON.parse(clean);
+    } catch (err) {
+      throw makeJsonLimitError(
+        "invalid_json",
+        0,
+        0,
+        400,
+        "HTTP 400 Bad Request: Invalid JSON syntax — " + err.message
+      );
+    }
+
+    const originalTokens = estimateApproxTokens(clean);
+    const compactedRes = compactJsonValueJs(parsed, opts);
+    const formatted = JSON.stringify(compactedRes.value, null, 2);
+    const compactedTokens = estimateApproxTokens(formatted);
+    const savedTokens = Math.max(0, originalTokens - compactedTokens);
+    const savingsPct = originalTokens > 0 ? (savedTokens / originalTokens) * 100 : 0;
+
+    return {
+      content: formatted,
+      validJson: true,
+      stats: Object.assign({}, compactedRes.stats, {
+        observedDepth: structure.observedMaxDepth,
+        originalTokens: originalTokens,
+        compactedTokens: compactedTokens,
+        savedTokens: savedTokens,
+        savingsPct: Math.round(savingsPct * 10) / 10,
+      }),
+    };
+  }
+
+  function buildJsonCliCommand(opts) {
+    const parts = ["ctxpack", "json", "payload.json"];
+    parts.push("--max-depth", String(opts.maxDepth || 16));
+    parts.push("--max-items", String(opts.maxArrayItems || 4));
+    parts.push("--max-keys", String(opts.maxKeys || 14));
+    parts.push("--max-str", String(opts.maxStringChars || 140));
+    parts.push("-o", "compact.json");
+    return parts.join(" ");
+  }
+
+  function buildSampleJsonPreset(presetId) {
+    if (presetId === "rag-vector") {
+      const vecA = [];
+      const vecB = [];
+      for (let i = 0; i < 1536; i += 1) {
+        vecA.push(Number((Math.sin(i * 0.13) * 0.48).toFixed(5)));
+        vecB.push(Number((Math.cos(i * 0.11) * 0.39).toFixed(5)));
+      }
+      const demoKey = ["sk", "demo", "ragSampleKey9876543210abcdef"].join("-");
+      return JSON.stringify(
+        {
+          index: "prod-code-embeddings-v3",
+          endpoint: "https://vectordb.internal/v1/query?api_key=" + demoKey,
+          matches: [
+            {
+              id: "chunk_packer_01",
+              score: 0.9412,
+              path: "src/ctxpack/packer.py",
+              embedding: vecA,
+            },
+            {
+              id: "chunk_graph_02",
+              score: 0.8934,
+              path: "src/ctxpack/graph.py",
+              embedding: vecB,
+            },
+          ],
+        },
+        null,
+        2
+      );
+    }
+
+    if (presetId === "api-array") {
+      const events = [];
+      for (let i = 1; i <= 200; i += 1) {
+        if (i === 19) {
+          events.push({
+            id: "evt_" + i,
+            type: "transfer.failed",
+            error_code: "RISK_VELOCITY_LIMIT",
+            retryable: false,
+            diagnostic_trace:
+              "VelocityEvaluator rejected transfer above rolling 5m threshold across shard us-east-1a with upstream correlation frame #88412-99201-ab772c-extended-audit-trail-payload",
+          });
+        } else {
+          events.push({
+            id: "evt_" + i,
+            type: "transfer.settled",
+            amount_cents: 1250 * ((i % 9) + 1),
+            currency: "USD",
+          });
+        }
+      }
+      return JSON.stringify({ object: "list", total_count: 200, data: events }, null, 2);
+    }
+
+    if (presetId === "openapi-wide") {
+      const doc = {
+        "x-legacy-gateway-flag-01": true,
+        "x-legacy-gateway-flag-02": "v1-compat",
+        "x-legacy-audit-owner": "platform-team",
+        "x-internal-build-sha": "9f82c1e4a",
+        "x-codegen-target": "typescript-fetch",
+        "x-rate-tier-bronze": 60,
+        "x-rate-tier-silver": 300,
+        "x-rate-tier-gold": 1200,
+        "x-region-primary": "us-east-1",
+        "x-region-failover": "eu-west-1",
+        openapi: "3.1.0",
+        info: { title: "ctxpack Serve Local Context API", version: "1.2.0" },
+        paths: {
+          "/health": { get: { summary: "Health & limits telemetry" } },
+          "/api/v1/bundle": { post: { summary: "Pack repository context window" } },
+          "/mcp": { post: { summary: "Streamable HTTP MCP JSON-RPC 2.0" } },
+        },
+        components: {
+          schemas: {
+            BundleRequest: {
+              type: "object",
+              required: ["window"],
+              properties: {
+                window: { type: "string" },
+                auto_skeleton: { type: "boolean" },
+                kv_cache: { type: "boolean" },
+              },
+            },
+          },
+        },
+        "x-telemetry-sampling": 0.05,
+        "x-SLA-p99-ms": 45,
+        "x-deprecated-xml-soap": false,
+        "x-extra-field-18": "omitted-by-priority-cap",
+        "x-extra-field-19": "omitted-by-priority-cap",
+        "x-extra-field-20": "omitted-by-priority-cap",
+      };
+      return JSON.stringify(doc, null, 2);
+    }
+
+    // 64-deep nesting bomb test payload
+    let nested = '{"core": "unreachable_below_depth_limit"}';
+    for (let d = 0; d < 64; d += 1) {
+      nested = "[" + nested + "]";
+    }
+    return nested;
+  }
+
+  /* =========================================================================
+   * 6. PROVIDER HTTP API ENVELOPE BUILDER (`openai`, `anthropic`, `gemini`)
+   * ========================================================================= */
+  function buildHttpEnvelope(sim, options) {
+    const opts = options || {};
+    const provider = opts.provider || "anthropic";
+    const prompt = (opts.prompt || "Analyze this repository context.").trim();
+    const maxOutputTokens = Math.min(32768, Math.max(512, Number(sim.reserveOutput) || 4096));
+
+    const stableEntries = sim.orderedEntries.filter(
+      (e) => e.tier === 0 || e.tier === 1 || e.mode === "skeleton"
+    );
+    const activeEntries = sim.orderedEntries.filter(
+      (e) => !(e.tier === 0 || e.tier === 1 || e.mode === "skeleton")
+    );
+
+    const stableSummaryLines = [
+      "# Repository Immutable & AST-Skeleton Prefix (" + stableEntries.length + " files)",
+    ];
+    for (const e of stableEntries.slice(0, 14)) {
+      stableSummaryLines.push("## " + e.path + " [" + e.mode + " · ~" + e.tokens + " tok]");
+    }
+    if (stableEntries.length > 14) {
+      stableSummaryLines.push("... (+" + (stableEntries.length - 14) + " additional cached prefix entries)");
+    }
+
+    const activeSummaryLines = [
+      "# Active Full-Fidelity Implementation Files (" + activeEntries.length + " files)",
+    ];
+    for (const e of activeEntries.slice(0, 10)) {
+      activeSummaryLines.push("## " + e.path + " [full · ~" + e.tokens + " tok]");
+    }
+    if (activeEntries.length > 10) {
+      activeSummaryLines.push("... (+" + (activeEntries.length - 10) + " additional full entries)");
+    }
+
+    const stableBlockText = stableSummaryLines.join("\n");
+    const activeBlockText = activeSummaryLines.join("\n") + "\n\nTask:\n" + prompt;
+    const combinedContext = stableBlockText + "\n\n" + activeSummaryLines.join("\n");
+
+    let envelope;
+    let endpointUrl;
+    let curlLines;
+
+    if (provider === "anthropic") {
+      endpointUrl = "https://api.anthropic.com/v1/messages";
+      envelope = {
+        model: opts.model || "claude-sonnet-4-20250514",
+        max_tokens: maxOutputTokens,
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: stableBlockText,
+                cache_control: { type: "ephemeral" },
+              },
+              {
+                type: "text",
+                text: activeBlockText,
+              },
+            ],
+          },
+        ],
+      };
+      curlLines = [
+        "curl -X POST " + endpointUrl + " \\",
+        '  -H "x-api-key: $ANTHROPIC_API_KEY" \\',
+        '  -H "anthropic-version: 2023-06-01" \\',
+        '  -H "content-type: application/json" \\',
+        "  -d @payload.json",
+      ];
+    } else if (provider === "openai") {
+      endpointUrl = "https://api.openai.com/v1/chat/completions";
+      envelope = {
+        model: opts.model || "gpt-4o",
+        max_completion_tokens: maxOutputTokens,
+        messages: [
+          {
+            role: "developer",
+            content: combinedContext,
+          },
+          {
+            role: "user",
+            content: prompt,
+          },
+        ],
+      };
+      curlLines = [
+        "curl -X POST " + endpointUrl + " \\",
+        '  -H "Authorization: Bearer $OPENAI_API_KEY" \\',
+        '  -H "Content-Type: application/json" \\',
+        "  -d @payload.json",
+      ];
+    } else if (provider === "gemini") {
+      const geminiModel = opts.model || "gemini-2.5-pro";
+      endpointUrl =
+        "https://generativelanguage.googleapis.com/v1beta/models/" +
+        geminiModel +
+        ":generateContent";
+      envelope = {
+        systemInstruction: {
+          parts: [{ text: "You are a senior software architect reviewing a packed ctxpack repository bundle." }],
+        },
+        contents: [
+          {
+            role: "user",
+            parts: [{ text: combinedContext + "\n\nTask:\n" + prompt }],
+          },
+        ],
+        generationConfig: {
+          maxOutputTokens: maxOutputTokens,
+        },
+      };
+      curlLines = [
+        'curl -X POST "' + endpointUrl + '?key=$GEMINI_API_KEY" \\',
+        '  -H "Content-Type: application/json" \\',
+        "  -d @payload.json",
+      ];
+    } else {
+      throw new Error("Unsupported envelope provider: " + provider);
+    }
+
+    const jsonBody = JSON.stringify(envelope, null, 2);
+    const payloadBytes = utf8ByteLength(jsonBody);
+    const maxLimit = Number(opts.maxPayloadBytes) || MAX_ENVELOPE_BYTES;
+    if (payloadBytes > maxLimit) {
+      throw new Error(
+        "HTTP envelope size " + payloadBytes + " bytes exceeds maxPayloadBytes=" + maxLimit
+      );
+    }
+
+    return {
+      provider: provider,
+      endpointUrl: endpointUrl,
+      envelope: envelope,
+      jsonBody: jsonBody,
+      curlSnippet: curlLines.join("\n"),
+      payloadBytes: payloadBytes,
+      cachedPrefixFiles: stableEntries.length,
+      cachedPrefixTokens: sim.prefixSegmentTokens + sim.skelSegmentTokens,
+      activeSuffixFiles: activeEntries.length,
+      activeSuffixTokens: sim.fullSegmentTokens,
+    };
+  }
+
+  /* =========================================================================
+   * 7. SAME-ORIGIN LOCAL `ctxpack serve` CONNECTOR
+   * ========================================================================= */
+  async function probeLocalServer(fetchImpl, protocolStr) {
+    const proto = String(protocolStr || "");
+    if (proto !== "http:" && proto !== "https:") {
+      return { connected: false, mode: "offline", reason: "non-http-protocol" };
+    }
+    if (typeof fetchImpl !== "function") {
+      return { connected: false, mode: "offline", reason: "no-fetch" };
+    }
+
+    try {
+      const resp = await fetchImpl("./health", {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        cache: "no-store",
+      });
+      if (!resp || !resp.ok) {
+        return { connected: false, mode: "offline", status: resp ? resp.status : 0 };
+      }
+      const data = await resp.json();
+      if (data && data.status === "ok" && data.service === "ctxpack") {
+        return {
+          connected: true,
+          mode: "live",
+          version: String(data.version || "1.2.0"),
+          root: String(data.root || "workspace"),
+          limits: data.limits || {},
+        };
+      }
+      return { connected: false, mode: "offline", reason: "unrecognized-health" };
+    } catch (_err) {
+      return { connected: false, mode: "offline", reason: "network-unavailable" };
+    }
+  }
+
+  async function syncLiveWorkspace(fetchImpl, authToken) {
+    const headers = { Accept: "application/json" };
+    if (authToken) {
+      headers.Authorization = "Bearer " + authToken;
+    }
+    const resp = await fetchImpl("./api/v1/tree?top=500", {
+      method: "GET",
+      headers: headers,
+      cache: "no-store",
+    });
+    if (!resp.ok) {
+      throw new Error("GET ./api/v1/tree returned HTTP " + resp.status);
+    }
+    const rateRemaining = resp.headers && typeof resp.headers.get === "function"
+      ? resp.headers.get("RateLimit-Remaining")
+      : null;
+    const payload = await resp.json();
+    const repo = parseImportedCtxpackJson(JSON.stringify(payload));
+    return { repo: repo, rateLimitRemaining: rateRemaining };
+  }
+
+  async function runLiveHttpBundle(fetchImpl, config, authToken) {
+    const headers = {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    };
+    if (authToken) {
+      headers.Authorization = "Bearer " + authToken;
+    }
+    const reqBody = {
+      window: formatWindowCliFlag(config.contextWindow || 128000),
+      reserve_output: config.reserveOutput || 16000,
+      auto_skeleton: config.strategy === "auto-skeleton",
+      skeleton: config.strategy === "skeleton",
+      smart_rank: Boolean(config.smartRank),
+      kv_cache: Boolean(config.kvCacheOrder),
+      repo_map: Boolean(config.includeRepoMap),
+      output_format: "json",
+    };
+    if (config.focusTarget) {
+      reqBody.focus = [config.focusTarget];
+      reqBody.focus_hops = Number(config.sliceHops) || 2;
+    }
+
+    const resp = await fetchImpl("./api/v1/bundle", {
+      method: "POST",
+      headers: headers,
+      body: JSON.stringify(reqBody),
+    });
+    if (!resp.ok) {
+      throw new Error("POST ./api/v1/bundle returned HTTP " + resp.status);
+    }
+    const rateRemaining = resp.headers && typeof resp.headers.get === "function"
+      ? resp.headers.get("RateLimit-Remaining")
+      : null;
+    const payload = await resp.json();
+    const bundleJsonStr =
+      payload && typeof payload.rendered === "string" && payload.rendered.trim().startsWith("{")
+        ? payload.rendered
+        : JSON.stringify(payload);
+    const repo = parseImportedCtxpackJson(bundleJsonStr);
+    return {
+      repo: repo,
+      metadata: payload.metadata || null,
+      rateLimitRemaining: rateRemaining,
+    };
+  }
+
+  /* =========================================================================
+   * 8. CLI COMMAND GENERATOR & REAL CTXPACK JSON IMPORTER
    * ========================================================================= */
   function formatWindowCliFlag(tokens) {
     for (const preset of MODEL_PRESETS) {
@@ -995,6 +1988,7 @@
     const winFlag = formatWindowCliFlag(config.contextWindow);
     const matchingPreset = MODEL_PRESETS.find((m) => m.contextWindow === config.contextWindow);
     const defaultReserve = matchingPreset ? matchingPreset.defaultReserve : 16000;
+    const trimmedQuery = (config.taskQuery || "").trim();
 
     const parts = ["ctxpack"];
     if (config.focusTarget) {
@@ -1003,6 +1997,9 @@
       if (config.sliceDir && config.sliceDir !== "both") {
         parts.push("--direction", config.sliceDir);
       }
+    } else if (trimmedQuery) {
+      const safeQ = trimmedQuery.replace(/"/g, '\\"');
+      parts.push("query", '"' + safeQ + '"', ".");
     } else {
       parts.push("bundle", ".");
     }
@@ -1022,7 +2019,7 @@
     if (config.kvCacheOrder) {
       parts.push("--kv-cache");
     }
-    if (config.smartRank && !config.focusTarget) {
+    if (config.smartRank && !config.focusTarget && !trimmedQuery) {
       parts.push("--smart-rank");
     }
     if (config.includeRepoMap) {
@@ -1048,7 +2045,7 @@
     if (lower.endsWith(".rs")) return "Rust";
     if (lower.endsWith(".md") || lower.endsWith(".rst")) return "Markdown";
     if (lower.endsWith(".toml")) return "TOML";
-    if (lower.endsWith(".json")) return "JSON";
+    if (lower.endsWith(".json") || lower.endsWith(".jsonl")) return "JSON";
     if (lower.endsWith(".yml") || lower.endsWith(".yaml")) return "YAML";
     if (lower.endsWith(".sql")) return "SQL";
     return "Text";
@@ -1134,6 +2131,12 @@
       throw new Error("Paste non-empty JSON from `ctxpack tree --json` or `ctxpack bundle --format json`.");
     }
 
+    validateJsonStructureJs(jsonText, {
+      maxBytes: 10485760,
+      maxDepth: 64,
+      maxTotalNodes: 250000,
+    });
+
     let parsed;
     try {
       parsed = JSON.parse(jsonText.replace(/^\uFEFF/, ""));
@@ -1148,7 +2151,6 @@
     const extractedFiles = [];
     let repoName = "imported-repo";
 
-    // Schema A: `ctxpack tree --json` -> { root, total_tokens, top_files: [...] }
     if (Array.isArray(parsed.top_files)) {
       repoName = String(parsed.root || "tree-profile");
       for (const item of parsed.top_files) {
@@ -1176,7 +2178,6 @@
         );
       }
     } else if (Array.isArray(parsed.files)) {
-      // Schema B: `ctxpack bundle --format json` -> { repository, metadata, files: [...], omitted_files: [...] }
       repoName = String(parsed.repository || parsed.root || "bundle-repo");
       const rawContentByPath = new Map();
 
@@ -1232,7 +2233,6 @@
         }
       }
     } else if (parsed.nodes && typeof parsed.nodes === "object") {
-      // Schema C: `ctxpack graph --format json` -> { nodes: { "src/a.py": { language, imports, ... } } }
       repoName = String(parsed.root || parsed.repository || "graph-repo");
       const entries = Array.isArray(parsed.nodes)
         ? parsed.nodes
@@ -1259,7 +2259,6 @@
       throw new Error("The imported JSON contained zero repository files.");
     }
 
-    // Synthesize lightweight directory-coherent edges if tree --json had no source bodies
     const hasAnyEdges = extractedFiles.some((f) => f.imports && f.imports.length > 0);
     if (!hasAnyEdges && extractedFiles.length > 2) {
       const codeFiles = extractedFiles.filter((f) => SKELETON_SUPPORTED_LANGS.has(f.language));
@@ -1275,12 +2274,13 @@
       id: "custom",
       name: repoName,
       title: repoName + " (Imported JSON)",
+      queryPresets: ["main entrypoint router", "config schema validation"],
       files: extractedFiles,
     };
   }
 
   /* =========================================================================
-   * 5. SYNTHETIC CODE & AST SKELETON PREVIEW RENDERER
+   * 9. SYNTHETIC CODE & AST SKELETON PREVIEW RENDERER
    * ========================================================================= */
   function buildFilePreviewText(file, previewKind) {
     if (previewKind === "skeleton" && file.customSkelPreview) {
@@ -1400,19 +2400,33 @@
   }
 
   /* =========================================================================
-   * 6. INTERACTIVE BROWSER WORKBENCH CONTROLLER
+   * 10. INTERACTIVE BROWSER WORKBENCH CONTROLLER
    * ========================================================================= */
   function bootstrapDomStudio() {
     const dom = {
+      serverModePill: document.getElementById("server-mode-pill"),
+      serverStatusDot: document.getElementById("server-status-dot"),
+      serverModeLabel: document.getElementById("server-mode-label"),
+      syncLiveTreeBtn: document.getElementById("sync-live-tree-btn"),
+      liveHttpPackBtn: document.getElementById("live-http-pack-btn"),
+      jumpJsonLabBtn: document.getElementById("jump-json-lab-btn"),
       openImportBtn: document.getElementById("open-import-btn"),
       exportReportBtn: document.getElementById("export-report-btn"),
+
       repoPresets: document.getElementById("repo-presets"),
       presetCtxpack: document.getElementById("preset-ctxpack"),
       presetPolyglot: document.getElementById("preset-polyglot"),
       presetSaas: document.getElementById("preset-saas"),
       customRepoPill: document.getElementById("custom-repo-pill"),
       repoHeadlineStats: document.getElementById("repo-headline-stats"),
+
+      bm25QueryInput: document.getElementById("bm25-query-input"),
+      clearQueryBtn: document.getElementById("clear-query-btn"),
+      queryPresetChips: document.getElementById("query-preset-chips"),
+      bm25QueryStats: document.getElementById("bm25-query-stats"),
+
       cliCommandText: document.getElementById("cli-command-text"),
+      liveServerTelemetry: document.getElementById("live-server-telemetry"),
       cliSecondaryHint: document.getElementById("cli-secondary-hint"),
       copyCliBtn: document.getElementById("copy-cli-btn"),
 
@@ -1493,6 +2507,7 @@
       inspLangBadge: document.getElementById("insp-lang-badge"),
       inspModeBadge: document.getElementById("insp-mode-badge"),
       inspHopBadge: document.getElementById("insp-hop-badge"),
+      inspBm25Badge: document.getElementById("insp-bm25-badge"),
       inspPath: document.getElementById("insp-path"),
       inspSliceBtn: document.getElementById("insp-slice-btn"),
       inspPinBtn: document.getElementById("insp-pin-btn"),
@@ -1510,6 +2525,39 @@
       inspCodePreview: document.getElementById("insp-code-preview"),
       streamCountBadge: document.getElementById("stream-count-badge"),
       packedStreamList: document.getElementById("packed-stream-list"),
+
+      v12LabsGrid: document.getElementById("v12-labs-grid"),
+      jsonLimitsLabCard: document.getElementById("json-limits-lab-card"),
+      jsonSavingsBadge: document.getElementById("json-savings-badge"),
+      jsonLabPresets: document.getElementById("json-lab-presets"),
+      jsonMaxItems: document.getElementById("json-max-items"),
+      jsonMaxDepth: document.getElementById("json-max-depth"),
+      jsonMaxKeys: document.getElementById("json-max-keys"),
+      jsonMaxStr: document.getElementById("json-max-str"),
+      jsonCollapseVectors: document.getElementById("json-collapse-vectors"),
+      jsonRedactSecrets: document.getElementById("json-redact-secrets"),
+      jsonStrictDepthReject: document.getElementById("json-strict-depth-reject"),
+      jsonBeforeStats: document.getElementById("json-before-stats"),
+      jsonAfterStats: document.getElementById("json-after-stats"),
+      jsonLabInput: document.getElementById("json-lab-input"),
+      jsonLabOutput: document.getElementById("json-lab-output"),
+      jsonGuardAlert: document.getElementById("json-guard-alert"),
+      jsonCliCommand: document.getElementById("json-cli-command"),
+      copyCompactedJsonBtn: document.getElementById("copy-compacted-json-btn"),
+      copyJsonCliBtn: document.getElementById("copy-json-cli-btn"),
+
+      envelopeLabCard: document.getElementById("envelope-lab-card"),
+      envelopeSizeBadge: document.getElementById("envelope-size-badge"),
+      envelopeProviderPills: document.getElementById("envelope-provider-pills"),
+      envFmtJson: document.getElementById("env-fmt-json"),
+      envFmtCurl: document.getElementById("env-fmt-curl"),
+      envelopePromptInput: document.getElementById("envelope-prompt-input"),
+      envelopeCacheCallout: document.getElementById("envelope-cache-callout"),
+      envelopeCacheDetail: document.getElementById("envelope-cache-detail"),
+      envelopeOutputPre: document.getElementById("envelope-output-pre"),
+      envelopeCliCommand: document.getElementById("envelope-cli-command"),
+      copyEnvelopeBtn: document.getElementById("copy-envelope-btn"),
+      copyEnvelopeCliBtn: document.getElementById("copy-envelope-cli-btn"),
 
       modelsMatrixTbody: document.getElementById("models-matrix-tbody"),
 
@@ -1543,6 +2591,7 @@
       sliceDir: "both",
       showDepArcs: true,
       searchQuery: "",
+      taskQuery: "",
       focusTarget: null,
       inspectedPath: "src/ctxpack/packer.py",
       hoveredPath: null,
@@ -1551,6 +2600,14 @@
       excludedPaths: new Set(),
       tileCenters: new Map(),
       lastSim: null,
+
+      serverConnected: false,
+      serverRootName: "",
+      serverAuthToken: "",
+
+      envelopeProvider: "anthropic",
+      envelopeAsCurl: false,
+      activeJsonPreset: "rag-vector",
     };
 
     function getActiveRepo() {
@@ -1576,16 +2633,50 @@
       return ((part / whole) * 100).toFixed(1) + "%";
     }
 
+    function copyTextWithFlash(btn, text, copiedLabel) {
+      const prev = btn.textContent;
+      const flash = () => {
+        btn.textContent = copiedLabel || "Copied!";
+        setTimeout(() => {
+          btn.textContent = prev;
+        }, 1300);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(flash).catch(flash);
+      } else {
+        flash();
+      }
+    }
+
+    function renderQueryPresetChips(repo) {
+      dom.queryPresetChips.replaceChildren();
+      const presets = repo.queryPresets || [];
+      for (const qText of presets) {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "query-chip";
+        chip.textContent = qText;
+        chip.addEventListener("click", () => {
+          state.taskQuery = qText;
+          state.focusTarget = null;
+          dom.bm25QueryInput.value = qText;
+          renderAll();
+        });
+        dom.queryPresetChips.appendChild(chip);
+      }
+    }
+
     function selectRepository(repoId) {
       state.activeRepoId = repoId;
       const repo = getActiveRepo();
       state.graph = buildDependencyGraph(repo.files);
       state.focusTarget = null;
       state.hoveredPath = null;
+      state.taskQuery = "";
+      dom.bm25QueryInput.value = "";
       state.pinnedPaths.clear();
       state.excludedPaths.clear();
 
-      // Pick highest-PageRank code file for immediate rich inspector telemetry
       let bestFile = repo.files[0];
       let bestPr = -1;
       for (const f of repo.files) {
@@ -1597,6 +2688,7 @@
         }
       }
       state.inspectedPath = bestFile ? bestFile.path : "";
+      renderQueryPresetChips(repo);
       renderAll();
     }
 
@@ -1631,14 +2723,25 @@
         state.graph.edgeCount +
         " import edges";
 
+      dom.clearQueryBtn.hidden = !state.taskQuery.trim();
+      if (state.taskQuery.trim()) {
+        const directCnt = sim.queryHits.filter((h) => h.isDirectMatch).length;
+        const graphCnt = sim.queryHits.length - directCnt;
+        dom.bm25QueryStats.hidden = false;
+        dom.bm25QueryStats.textContent =
+          directCnt + " BM25 hits + " + graphCnt + " 1-hop neighbors ranked";
+      } else {
+        dom.bm25QueryStats.hidden = true;
+      }
+
       const cli = buildCliCommand(state);
       dom.cliCommandText.textContent = cli;
 
-      if (sim.budgetOmittedCount > 0 && !state.focusTarget) {
+      if (sim.budgetOmittedCount > 0 && !state.focusTarget && !state.taskQuery.trim()) {
         const estChunks = Math.max(2, Math.ceil(sim.rawRepoTokens / Math.max(4000, sim.usableInputBudget)));
         dom.cliSecondaryHint.hidden = false;
         dom.cliSecondaryHint.textContent =
-          "Zero-loss multi-chunk alternative (" +
+          "Zero-loss multi-chunk (" +
           estChunks +
           " parts): ctxpack split . --window " +
           formatWindowCliFlag(state.contextWindow);
@@ -1708,6 +2811,10 @@
         dom.gaugeStatusPill.className = "status-pill fit";
         dom.gaugeStatusPill.textContent =
           "BLAST-RADIUS SLICE FIT (" + sim.orderedEntries.length + " FILES)";
+      } else if (state.taskQuery.trim()) {
+        dom.gaugeStatusPill.className = "status-pill fit";
+        dom.gaugeStatusPill.textContent =
+          "BM25 QUERY PACKED (" + sim.queryHits.length + " RANKED)";
       } else {
         dom.gaugeStatusPill.className = "status-pill fit";
         dom.gaugeStatusPill.textContent = "100% REPO FIT · ZERO OMITTED";
@@ -1736,7 +2843,6 @@
       dom.gaugeUtilizationPct.textContent =
         fmtNum(totalWindowUsed) + " / " + fmtNum(sim.contextWindow) + " (" + utilRatio.toFixed(1) + "%)";
 
-      // Overflow callout banner
       if (sim.budgetOmittedCount > 0 || sim.hardWindowOverflow > 0) {
         dom.overflowBanner.hidden = false;
         if (sim.hardWindowOverflow > 0) {
@@ -1761,7 +2867,6 @@
         dom.overflowBanner.hidden = true;
       }
 
-      // 5 Legend Telemetry Cards
       dom.legendPrefixVal.textContent = fmtNum(sim.prefixSegmentTokens) + " tok";
       dom.legendPrefixPct.textContent = pctStr(sim.prefixSegmentTokens, sim.contextWindow);
 
@@ -1789,7 +2894,6 @@
         dom.legendSlackPct.textContent = pctStr(sim.slackTokens, sim.contextWindow);
       }
 
-      // KV-Cache Pipeline Strip
       dom.kvPipelineStrip.classList.toggle("disabled-kv", !state.kvCacheOrder);
       dom.kvTier0Stat.textContent =
         sim.tier0Count + " files · " + fmtCompactTok(sim.tier0Tokens) + " tok";
@@ -1826,7 +2930,15 @@
     function getGroupName(relPath) {
       const parts = relPath.split("/");
       if (parts.length === 1) return "(root)";
-      if (parts.length >= 3 && (parts[0] === "src" || parts[0] === "services" || parts[0] === "packages" || parts[0] === "backend" || parts[0] === "frontend" || parts[0] === "engine")) {
+      if (
+        parts.length >= 3 &&
+        (parts[0] === "src" ||
+          parts[0] === "services" ||
+          parts[0] === "packages" ||
+          parts[0] === "backend" ||
+          parts[0] === "frontend" ||
+          parts[0] === "engine")
+      ) {
         return parts[0] + "/" + parts[1];
       }
       return parts[0];
@@ -1853,7 +2965,8 @@
         dom.activeSliceBar.hidden = true;
       }
 
-      const query = state.searchQuery.trim().toLowerCase();
+      const filterText = state.searchQuery.trim().toLowerCase();
+      const hasActiveTaskQuery = Boolean(state.taskQuery.trim()) && sim.queryHits.length > 0;
 
       const weightedFiles = repo.files.map((file) => {
         const entry = sim.entryByPath.get(file.path);
@@ -1943,6 +3056,7 @@
         const entry = box.item.entry;
         const mode = entry ? entry.mode : "omitted";
         const palette = getLangVisual(file.language);
+        const qHit = sim.queryHitByPath.get(file.path) || null;
 
         const pad = 1.2;
         const rx = Math.max(0, box.x + pad);
@@ -1962,18 +3076,21 @@
           fillColor = palette.skelFill;
         }
 
-        const matchesSearch =
-          !query ||
-          file.path.toLowerCase().includes(query) ||
-          file.language.toLowerCase().includes(query) ||
-          file.symbols.some((s) => s.toLowerCase().includes(query));
+        const matchesFilter =
+          !filterText ||
+          file.path.toLowerCase().includes(filterText) ||
+          file.language.toLowerCase().includes(filterText) ||
+          file.symbols.some((s) => s.toLowerCase().includes(filterText));
+
+        const dimmedByQuery = hasActiveTaskQuery && !qHit;
 
         const g = createSvgEl("g", {
           class:
             "treemap-tile" +
             (state.inspectedPath === file.path ? " is-selected" : "") +
             (state.focusTarget === file.path ? " is-slice-target" : "") +
-            (!matchesSearch ? " is-dimmed" : ""),
+            (qHit ? " is-bm25-hit" : "") +
+            (!matchesFilter || dimmedByQuery ? " is-dimmed" : ""),
           tabindex: "0",
           role: "button",
           "data-path": file.path,
@@ -2063,10 +3180,11 @@
           g.appendChild(metaText);
         }
 
-        // Hop distance or top PageRank badge on roomy tiles
-        if (rw >= 104 && rh >= 54) {
+        if (rw >= 96 && rh >= 52) {
           let pillLabel = "";
-          if (sim.sliceMap && sim.sliceMap.has(file.path)) {
+          if (qHit) {
+            pillLabel = qHit.isDirectMatch ? "BM25 #" + qHit.rank : "+1-HOP";
+          } else if (sim.sliceMap && sim.sliceMap.has(file.path)) {
             const d = sim.sliceMap.get(file.path).distance;
             pillLabel = d === 0 ? "0-HOP SEED" : d + "-HOP";
           } else if (state.graph.nodes[file.path] && state.graph.nodes[file.path].rankIndex <= 5) {
@@ -2201,6 +3319,13 @@
         ["PageRank Centrality", prPct],
         ["Graph Degree", (node ? node.imports.length : 0) + " imports · " + (node ? node.importedBy.length : 0) + " callers"],
       ];
+      const qHit = sim.queryHitByPath.get(file.path);
+      if (qHit) {
+        rows.push([
+          "BM25 Query Score",
+          qHit.score.toFixed(2) + (qHit.isDirectMatch ? " (direct)" : " (1-hop boost)"),
+        ]);
+      }
       if (sim.sliceMap && sim.sliceMap.has(file.path)) {
         const info = sim.sliceMap.get(file.path);
         rows.push(["Blast Radius", info.distance + "-hop (" + info.relation + ")"]);
@@ -2224,8 +3349,8 @@
 
     function positionTooltip(ev) {
       const rect = dom.treemapStage.getBoundingClientRect();
-      const ttWidth = 275;
-      const ttHeight = 118;
+      const ttWidth = 280;
+      const ttHeight = 128;
       let left = ev.clientX - rect.left + 14;
       let top = ev.clientY - rect.top + 14;
       if (left + ttWidth > rect.width - 8) {
@@ -2284,6 +3409,16 @@
           sInfo.distance === 0 ? "0-HOP TARGET" : sInfo.distance + "-HOP " + sInfo.relation.toUpperCase();
       } else {
         dom.inspHopBadge.hidden = true;
+      }
+
+      const qHit = sim.queryHitByPath.get(file.path);
+      if (qHit) {
+        dom.inspBm25Badge.hidden = false;
+        dom.inspBm25Badge.textContent = qHit.isDirectMatch
+          ? "BM25 #" + qHit.rank + " (" + qHit.score.toFixed(1) + ")"
+          : "1-HOP GRAPH BOOST";
+      } else {
+        dom.inspBm25Badge.hidden = true;
       }
 
       dom.inspPath.textContent = file.path;
@@ -2351,7 +3486,6 @@
       dom.previewTabFull.classList.toggle("active", state.previewTab === "full");
       dom.inspCodePreview.textContent = buildFilePreviewText(file, state.previewTab);
 
-      // Ordered Prompt Stream List
       dom.streamCountBadge.textContent = sim.orderedEntries.length + " packed";
       dom.packedStreamList.replaceChildren();
       sim.orderedEntries.forEach((e, idx) => {
@@ -2388,6 +3522,107 @@
       });
     }
 
+    function renderJsonLimitsLab() {
+      const opts = {
+        maxArrayItems: Math.max(1, Number(dom.jsonMaxItems.value) || 4),
+        maxDepth: Math.max(2, Number(dom.jsonMaxDepth.value) || 16),
+        maxKeys: Math.max(3, Number(dom.jsonMaxKeys.value) || 14),
+        maxStringChars: Math.max(32, Number(dom.jsonMaxStr.value) || 140),
+        collapseVectors: dom.jsonCollapseVectors.checked,
+        redact: dom.jsonRedactSecrets.checked,
+        strictDepthReject: dom.jsonStrictDepthReject.checked,
+      };
+
+      dom.jsonCliCommand.textContent = buildJsonCliCommand(opts);
+
+      const raw = dom.jsonLabInput.value || "";
+      const beforeTok = estimateApproxTokens(raw);
+      dom.jsonBeforeStats.textContent = fmtNum(beforeTok) + " tok (" + fmtNum(utf8ByteLength(raw)) + " B)";
+
+      try {
+        const res = compactJsonTextJs(raw, opts);
+        dom.jsonGuardAlert.hidden = true;
+        dom.jsonLabOutput.textContent = res.content;
+        dom.jsonAfterStats.textContent =
+          fmtNum(res.stats.compactedTokens) +
+          " tok · depth " +
+          res.stats.observedDepth;
+
+        const badgeParts = ["-" + res.stats.savingsPct.toFixed(1) + "% tok"];
+        if (res.stats.vectorsCollapsed > 0) {
+          badgeParts.push(res.stats.vectorsCollapsed + " vec collapsed");
+        }
+        if (res.stats.redactions > 0) {
+          badgeParts.push(res.stats.redactions + " redacted");
+        }
+        dom.jsonSavingsBadge.textContent = badgeParts.join(" · ");
+      } catch (err) {
+        dom.jsonGuardAlert.hidden = false;
+        dom.jsonGuardAlert.textContent = err.message;
+        dom.jsonLabOutput.textContent =
+          "// Blocked by iterative non-recursive JSON safety guard before JSON.parse\n// " +
+          err.message;
+        dom.jsonAfterStats.textContent = "HTTP " + (err.httpStatus || 400) + " Blocked";
+        dom.jsonSavingsBadge.textContent = "Guard Triggered (" + (err.limitKind || "error") + ")";
+      }
+    }
+
+    function renderEnvelopeLab(sim) {
+      const buttons = dom.envelopeProviderPills.querySelectorAll(".model-pill");
+      buttons.forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.provider === state.envelopeProvider);
+      });
+      dom.envFmtJson.classList.toggle("active", !state.envelopeAsCurl);
+      dom.envFmtCurl.classList.toggle("active", state.envelopeAsCurl);
+
+      try {
+        const envRes = buildHttpEnvelope(sim, {
+          provider: state.envelopeProvider,
+          prompt: dom.envelopePromptInput.value,
+        });
+
+        const kb = (envRes.payloadBytes / 1024).toFixed(1);
+        dom.envelopeSizeBadge.textContent = kb + " KB / 10 MB Guard OK";
+
+        if (state.envelopeProvider === "anthropic") {
+          dom.envelopeCacheDetail.textContent =
+            "Block 1 (cache_control: ephemeral): " +
+            envRes.cachedPrefixFiles +
+            " prefix/skeleton files (~" +
+            fmtNum(envRes.cachedPrefixTokens) +
+            " tok) · Block 2: " +
+            envRes.activeSuffixFiles +
+            " active full files (~" +
+            fmtNum(envRes.activeSuffixTokens) +
+            " tok)";
+        } else if (state.envelopeProvider === "openai") {
+          dom.envelopeCacheDetail.textContent =
+            "Automatic 1,024-token prefix KV caching aligned via Tier 0 -> Tier 1 -> Tier 2 developer message ordering";
+        } else {
+          dom.envelopeCacheDetail.textContent =
+            "Gemini systemInstruction + deterministic prefix-ordered contents (" +
+            sim.orderedEntries.length +
+            " packed files)";
+        }
+
+        dom.envelopeOutputPre.textContent = state.envelopeAsCurl
+          ? envRes.curlSnippet + "\n\n# --- payload.json ---\n" + envRes.jsonBody
+          : envRes.jsonBody;
+
+        const baseCli = buildCliCommand(state).replace(/\s+-o\s+\S+$/, "");
+        dom.envelopeCliCommand.textContent =
+          baseCli +
+          " --envelope " +
+          state.envelopeProvider +
+          (state.envelopeAsCurl ? " --envelope-curl" : "") +
+          " -o " +
+          (state.envelopeAsCurl ? "request.sh" : "payload.json");
+      } catch (err) {
+        dom.envelopeSizeBadge.textContent = "Limit Exceeded";
+        dom.envelopeOutputPre.textContent = "// " + err.message;
+      }
+    }
+
     function renderModelsMatrix(repo) {
       dom.modelsMatrixTbody.replaceChildren();
 
@@ -2404,6 +3639,7 @@
           focusTarget: state.focusTarget,
           sliceHops: state.sliceHops,
           sliceDir: state.sliceDir,
+          taskQuery: state.taskQuery,
         });
 
         const autoSim = simulateContextPack(repo, state.graph, {
@@ -2418,6 +3654,7 @@
           focusTarget: state.focusTarget,
           sliceHops: state.sliceHops,
           sliceDir: state.sliceDir,
+          taskQuery: state.taskQuery,
         });
 
         const skelSim = simulateContextPack(repo, state.graph, {
@@ -2432,6 +3669,7 @@
           focusTarget: state.focusTarget,
           sliceHops: state.sliceHops,
           sliceDir: state.sliceDir,
+          taskQuery: state.taskQuery,
         });
 
         let recMode = "multi-chunk (`ctxpack split`)";
@@ -2516,16 +3754,102 @@
       renderFillGauge(repo, sim);
       renderTreemap(repo, sim);
       renderInspector(repo, sim);
+      renderEnvelopeLab(sim);
       renderModelsMatrix(repo);
     }
 
     /* =======================================================================
-     * EVENT LISTENERS
+     * SAME-ORIGIN `ctxpack serve` AUTO-DETECTION & LIVE ACTIONS
+     * ======================================================================= */
+    async function refreshServerConnection() {
+      const proto = typeof window !== "undefined" && window.location ? window.location.protocol : "";
+      const fetchFn = typeof window !== "undefined" && typeof window.fetch === "function"
+        ? window.fetch.bind(window)
+        : null;
+      const status = await probeLocalServer(fetchFn, proto);
+      state.serverConnected = status.connected;
+      state.serverRootName = status.root || "";
+
+      if (status.connected) {
+        dom.serverModePill.className = "connection-pill live";
+        dom.serverModeLabel.textContent =
+          "Live Server · ctxpack serve (" + status.root + ")";
+        dom.syncLiveTreeBtn.hidden = false;
+        dom.liveHttpPackBtn.hidden = false;
+      } else {
+        dom.serverModePill.className = "connection-pill offline";
+        dom.serverModeLabel.textContent = "Offline Studio Mode";
+        dom.syncLiveTreeBtn.hidden = true;
+        dom.liveHttpPackBtn.hidden = true;
+      }
+    }
+
+    dom.serverModePill.addEventListener("click", () => {
+      refreshServerConnection();
+    });
+
+    dom.syncLiveTreeBtn.addEventListener("click", async () => {
+      if (typeof window === "undefined" || typeof window.fetch !== "function") return;
+      try {
+        const res = await syncLiveWorkspace(window.fetch.bind(window), state.serverAuthToken);
+        state.customRepo = res.repo;
+        dom.customRepoPill.hidden = false;
+        dom.customRepoPill.textContent = res.repo.name + " (Live Tree · " + res.repo.files.length + ")";
+        if (res.rateLimitRemaining !== null) {
+          dom.liveServerTelemetry.hidden = false;
+          dom.liveServerTelemetry.textContent =
+            "GET /api/v1/tree OK · RateLimit-Remaining: " + res.rateLimitRemaining;
+        }
+        selectRepository("custom");
+      } catch (err) {
+        dom.liveServerTelemetry.hidden = false;
+        dom.liveServerTelemetry.textContent = err.message;
+      }
+    });
+
+    dom.liveHttpPackBtn.addEventListener("click", async () => {
+      if (typeof window === "undefined" || typeof window.fetch !== "function") return;
+      try {
+        const res = await runLiveHttpBundle(window.fetch.bind(window), state, state.serverAuthToken);
+        state.customRepo = res.repo;
+        dom.customRepoPill.hidden = false;
+        dom.customRepoPill.textContent = res.repo.name + " (Live Bundle · " + res.repo.files.length + ")";
+        dom.liveServerTelemetry.hidden = false;
+        dom.liveServerTelemetry.textContent =
+          "POST /api/v1/bundle OK" +
+          (res.rateLimitRemaining !== null ? " · RateLimit-Remaining: " + res.rateLimitRemaining : "");
+        selectRepository("custom");
+      } catch (err) {
+        dom.liveServerTelemetry.hidden = false;
+        dom.liveServerTelemetry.textContent = err.message;
+      }
+    });
+
+    dom.jumpJsonLabBtn.addEventListener("click", () => {
+      dom.jsonLimitsLabCard.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+
+    /* =======================================================================
+     * CORE WORKBENCH EVENT LISTENERS
      * ======================================================================= */
     dom.repoPresets.addEventListener("click", (ev) => {
       const btn = ev.target.closest(".preset-pill");
       if (!btn || !btn.dataset.repo) return;
       selectRepository(btn.dataset.repo);
+    });
+
+    dom.bm25QueryInput.addEventListener("input", () => {
+      state.taskQuery = dom.bm25QueryInput.value;
+      if (state.taskQuery.trim()) {
+        state.focusTarget = null;
+      }
+      renderAll();
+    });
+
+    dom.clearQueryBtn.addEventListener("click", () => {
+      state.taskQuery = "";
+      dom.bm25QueryInput.value = "";
+      renderAll();
     });
 
     dom.modelPresets.addEventListener("click", (ev) => {
@@ -2685,20 +4009,77 @@
     });
 
     dom.copyCliBtn.addEventListener("click", () => {
-      const cmd = dom.cliCommandText.textContent || "";
-      const flashCopied = () => {
-        const prev = dom.copyCliBtn.textContent;
-        dom.copyCliBtn.textContent = "Copied CLI!";
-        setTimeout(() => {
-          dom.copyCliBtn.textContent = prev;
-        }, 1400);
-      };
+      copyTextWithFlash(dom.copyCliBtn, dom.cliCommandText.textContent || "", "Copied CLI!");
+    });
 
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(cmd).then(flashCopied).catch(flashCopied);
-      } else {
-        flashCopied();
-      }
+    /* =======================================================================
+     * JSON LIMITS LAB & HTTP ENVELOPE LAB LISTENERS
+     * ======================================================================= */
+    function loadJsonPreset(presetId) {
+      state.activeJsonPreset = presetId;
+      const pills = dom.jsonLabPresets.querySelectorAll(".model-pill");
+      pills.forEach((p) => {
+        p.classList.toggle("active", p.dataset.jsonPreset === presetId);
+      });
+      dom.jsonLabInput.value = buildSampleJsonPreset(presetId);
+      renderJsonLimitsLab();
+    }
+
+    dom.jsonLabPresets.addEventListener("click", (ev) => {
+      const btn = ev.target.closest(".model-pill");
+      if (!btn || !btn.dataset.jsonPreset) return;
+      loadJsonPreset(btn.dataset.jsonPreset);
+    });
+
+    [
+      dom.jsonMaxItems,
+      dom.jsonMaxDepth,
+      dom.jsonMaxKeys,
+      dom.jsonMaxStr,
+      dom.jsonCollapseVectors,
+      dom.jsonRedactSecrets,
+      dom.jsonStrictDepthReject,
+      dom.jsonLabInput,
+    ].forEach((el) => {
+      el.addEventListener("input", renderJsonLimitsLab);
+      el.addEventListener("change", renderJsonLimitsLab);
+    });
+
+    dom.copyCompactedJsonBtn.addEventListener("click", () => {
+      copyTextWithFlash(dom.copyCompactedJsonBtn, dom.jsonLabOutput.textContent || "", "Copied JSON!");
+    });
+
+    dom.copyJsonCliBtn.addEventListener("click", () => {
+      copyTextWithFlash(dom.copyJsonCliBtn, dom.jsonCliCommand.textContent || "", "Copied CLI!");
+    });
+
+    dom.envelopeProviderPills.addEventListener("click", (ev) => {
+      const btn = ev.target.closest(".model-pill");
+      if (!btn || !btn.dataset.provider) return;
+      state.envelopeProvider = btn.dataset.provider;
+      renderEnvelopeLab(state.lastSim);
+    });
+
+    dom.envFmtJson.addEventListener("click", () => {
+      state.envelopeAsCurl = false;
+      renderEnvelopeLab(state.lastSim);
+    });
+
+    dom.envFmtCurl.addEventListener("click", () => {
+      state.envelopeAsCurl = true;
+      renderEnvelopeLab(state.lastSim);
+    });
+
+    dom.envelopePromptInput.addEventListener("input", () => {
+      renderEnvelopeLab(state.lastSim);
+    });
+
+    dom.copyEnvelopeBtn.addEventListener("click", () => {
+      copyTextWithFlash(dom.copyEnvelopeBtn, dom.envelopeOutputPre.textContent || "", "Copied!");
+    });
+
+    dom.copyEnvelopeCliBtn.addEventListener("click", () => {
+      copyTextWithFlash(dom.copyEnvelopeCliBtn, dom.envelopeCliCommand.textContent || "", "Copied CLI!");
     });
 
     dom.exportReportBtn.addEventListener("click", () => {
@@ -2706,7 +4087,7 @@
       const sim = state.lastSim;
       if (!sim) return;
       const report = {
-        generator: "ctxpack-context-window-studio/1.0.0",
+        generator: "ctxpack-context-window-studio/1.2.0",
         repository: repo.name,
         cli_command: buildCliCommand(state),
         window: {
@@ -2858,7 +4239,8 @@
             tokens: 5400,
             original_tokens: 5400,
             priority: 92.0,
-            content: "from auth.keys import KeyRing\nfrom auth.claims import validate_claims\n\nclass TokenIssuer:\n    def issue(self, sub: str) -> str:\n        return KeyRing.sign(validate_claims(sub))\n",
+            content:
+              "from auth.keys import KeyRing\nfrom auth.claims import validate_claims\n\nclass TokenIssuer:\n    def issue(self, sub: str) -> str:\n        return KeyRing.sign(validate_claims(sub))\n",
           },
           {
             path: "src/auth/keys.py",
@@ -2908,16 +4290,31 @@
       }
     });
 
+    renderQueryPresetChips(getActiveRepo());
+    loadJsonPreset("rag-vector");
     renderAll();
+    refreshServerConnection();
   }
 
   const exportedApi = {
     MODEL_PRESETS: MODEL_PRESETS,
     SAMPLE_REPOS: SAMPLE_REPOS,
+    estimateApproxTokens: estimateApproxTokens,
     buildDependencyGraph: buildDependencyGraph,
     sliceAround: sliceAround,
+    tokenizeQueryTerms: tokenizeQueryTerms,
+    rankFilesForQuery: rankFilesForQuery,
     squarifyTreemap: squarifyTreemap,
     simulateContextPack: simulateContextPack,
+    validateJsonStructureJs: validateJsonStructureJs,
+    compactJsonValueJs: compactJsonValueJs,
+    compactJsonTextJs: compactJsonTextJs,
+    buildJsonCliCommand: buildJsonCliCommand,
+    buildSampleJsonPreset: buildSampleJsonPreset,
+    buildHttpEnvelope: buildHttpEnvelope,
+    probeLocalServer: probeLocalServer,
+    syncLiveWorkspace: syncLiveWorkspace,
+    runLiveHttpBundle: runLiveHttpBundle,
     buildCliCommand: buildCliCommand,
     parseImportedCtxpackJson: parseImportedCtxpackJson,
   };
