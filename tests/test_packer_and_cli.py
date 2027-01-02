@@ -592,14 +592,27 @@ class PackerAndCliTests(unittest.TestCase):
             ]
             (root / "routes.yaml").write_text("\n".join(yaml_lines) + "\n", encoding="utf-8")
 
+            for rel_name in (
+                "README.md",
+                "catalog.json",
+                "dump.sql",
+                "metrics.csv",
+                "routes.yaml",
+            ):
+                os.utime(root / rel_name, (1_700_000_000.0, 1_700_000_000.0))
+
             res = pack_repository(
                 root,
-                PackOptions(budget=2400, auto_skeleton=True),
+                PackOptions(budget=1200, auto_skeleton=True),
             )
-            self.assertLessEqual(res.total_tokens, 2400)
+            self.assertLessEqual(res.total_tokens, 1200)
             self.assertEqual(len(res.entries), 5)
             by_path = {e.rel_path: e for e in res.entries}
+            self.assertEqual(by_path["README.md"].mode, "full")
             self.assertEqual(by_path["catalog.json"].mode, "skeleton")
+            self.assertEqual(by_path["dump.sql"].mode, "skeleton")
+            self.assertEqual(by_path["metrics.csv"].mode, "skeleton")
+            self.assertEqual(by_path["routes.yaml"].mode, "skeleton")
             parsed_compacted = json.loads(by_path["catalog.json"].content)
             self.assertIn("__ctxpack_vector__", parsed_compacted["embedding"])
             self.assertIn("CREATE TABLE events", by_path["dump.sql"].content)
