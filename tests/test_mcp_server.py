@@ -44,6 +44,7 @@ _EXPECTED_EIGHT_TOOLS = [
     "ctxpack_trace",
     "ctxpack_diff",
     "ctxpack_delta",
+    "ctxpack_symbols",
 ]
 
 
@@ -265,7 +266,7 @@ class CtxpackMcpServerTests(unittest.TestCase):
             resp = server.handle_message({"jsonrpc": "2.0", "id": 10, "method": "tools/list"})
             assert isinstance(resp, dict)
             tools = resp["result"]["tools"]
-            self.assertEqual(len(tools), 9)
+            self.assertEqual(len(tools), 10)
             self.assertEqual([t["name"] for t in tools], _EXPECTED_EIGHT_TOOLS)
 
             for tool in tools:
@@ -1651,7 +1652,7 @@ class CtxpackMcpServerTests(unittest.TestCase):
             self.assertEqual(len(lines), 4)
             decoded = [json.loads(ln) for ln in lines]
             self.assertEqual([msg["id"] for msg in decoded], [1, 2, 3, 4])
-            self.assertEqual(len(decoded[2]["result"]["tools"]), 9)
+            self.assertEqual(len(decoded[2]["result"]["tools"]), 10)
 
     def test_serve_stdio_content_length_header_framing_with_multiline_unicode_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1822,6 +1823,100 @@ class CtxpackMcpServerTests(unittest.TestCase):
             )
             assert isinstance(escape_resp, dict)
             self.assertTrue(escape_resp["result"]["isError"])
+
+    def test_tool_ctxpack_symbols_slice_list_mermaid_and_sandbox_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            secret = _dyn("gh", "p_", "Z8y7X6w5V4" * 4)
+            (root / "monolith.py").write_text(
+                f'TOKEN = "{secret}"\n\n'
+                "def check_depth(raw: str) -> bool:\n"
+                "    return raw.count('[') <= 32\n\n"
+                "def do_POST(body: str) -> str:\n"
+                "    return 'ok' if check_depth(body) else 'bad'\n\n"
+                "def unrelated(n: int) -> int:\n"
+                "    return n * 3\n",
+                encoding="utf-8",
+            )
+            server = CtxpackMcpServer(root)
+
+            # 1. slice mode with focus target + 1-hop expansion + automatic redaction
+            slice_resp = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 101,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "ctxpack_symbols",
+                        "arguments": {
+                            "path": "monolith.py",
+                            "targets": ["do_POST"],
+                            "hops": 1,
+                            "budget": 800,
+                        },
+                    },
+                }
+            )
+            assert isinstance(slice_resp, dict)
+            self.assertFalse(slice_resp["result"].get("isError", False))
+            txt = slice_resp["result"]["content"][0]["text"]
+            self.assertIn("check_depth(body)", txt)
+            self.assertNotIn("n * 3", txt)
+            self.assertNotIn(secret, txt)
+
+            # 2. list mode returns valid JSON symbol index
+            list_resp = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 102,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "ctxpack_symbols",
+                        "arguments": {"path": "monolith.py", "mode": "list"},
+                    },
+                }
+            )
+            assert isinstance(list_resp, dict)
+            self.assertFalse(list_resp["result"].get("isError", False))
+            sym_idx = json.loads(list_resp["result"]["content"][0]["text"])
+            self.assertEqual(sym_idx["total_symbols"], 3)
+
+            # 3. mermaid mode returns flowchart LR
+            mmd_resp = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 103,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "ctxpack_symbols",
+                        "arguments": {
+                            "path": "monolith.py",
+                            "mode": "mermaid",
+                            "targets": ["do_POST"],
+                        },
+                    },
+                }
+            )
+            assert isinstance(mmd_resp, dict)
+            self.assertIn("flowchart LR", mmd_resp["result"]["content"][0]["text"])
+
+            # 4. Path traversal & directory rejection
+            for bad_args in (
+                {"path": "../../../etc/passwd"},
+                {"path": "."},
+                {"path": "monolith.py", "hops": 99},
+                {"path": "monolith.py", "mode": "invalid"},
+            ):
+                bad_resp = server.handle_message(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 104,
+                        "method": "tools/call",
+                        "params": {"name": "ctxpack_symbols", "arguments": bad_args},
+                    }
+                )
+                assert isinstance(bad_resp, dict)
+                self.assertTrue(bad_resp["result"]["isError"])
 
 
 if __name__ == "__main__":

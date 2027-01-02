@@ -1374,6 +1374,7 @@ def build_openapi_spec(*, host: str = "127.0.0.1", port: int = 8765) -> dict[str
                         "fill_target": {"type": ["number", "null"]},
                         "skeleton": {"type": "boolean", "default": False},
                         "auto_skeleton": {"type": "boolean", "default": False},
+                        "hybrid": {"type": "boolean", "default": False},
                         "smart_rank": {"type": "boolean", "default": False},
                         "kv_cache": {"type": "boolean", "default": False},
                         "repo_map": {"type": "boolean", "default": False},
@@ -1482,7 +1483,7 @@ def build_openapi_spec(*, host: str = "127.0.0.1", port: int = 8765) -> dict[str
                     "properties": {
                         "path": {"type": "string"},
                         "language": {"type": "string"},
-                        "mode": {"type": "string", "enum": ["full", "skeleton"]},
+                        "mode": {"type": "string", "enum": ["full", "hybrid", "skeleton"]},
                         "tokens": {"type": "integer", "minimum": 0},
                         "original_tokens": {"type": "integer", "minimum": 0},
                         "priority": {"type": "number"},
@@ -1537,6 +1538,7 @@ def build_openapi_spec(*, host: str = "127.0.0.1", port: int = 8765) -> dict[str
                         "model": {"type": ["string", "null"]},
                         "skeleton": {"type": "boolean", "default": False},
                         "auto_skeleton": {"type": "boolean", "default": False},
+                        "hybrid": {"type": "boolean", "default": False},
                         "smart_rank": {"type": "boolean", "default": False},
                         "kv_cache": {"type": "boolean", "default": False},
                         "repo_map": {"type": "boolean", "default": False},
@@ -3392,7 +3394,26 @@ class CtxpackRequestHandler(BaseHTTPRequestHandler):
                     f"Unknown endpoint '{route}'.",
                 )
 
-            parsed_body = self._read_bounded_json_post_body()
+            try:
+                parsed_body = self._read_bounded_json_post_body()
+            except _HttpApiError as parse_exc:
+                if route in ("/mcp", "/api/v1/mcp") and parse_exc.code in (
+                    "invalid_json",
+                    "empty_json_body",
+                ):
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {
+                                "code": -32700,
+                                "message": f"Parse error: {parse_exc.message}",
+                            },
+                        },
+                    )
+                    return
+                raise
             handler(parsed_body)
 
         except _HttpApiError as exc:
@@ -3742,6 +3763,7 @@ class CtxpackRequestHandler(BaseHTTPRequestHandler):
             "fill_target",
             "skeleton",
             "auto_skeleton",
+            "hybrid",
             "smart_rank",
             "kv_cache",
             "repo_map",
@@ -3776,6 +3798,7 @@ class CtxpackRequestHandler(BaseHTTPRequestHandler):
             )
 
         smart_rank = _parse_strict_bool(body.get("smart_rank"), "smart_rank", default=False)
+        hybrid = _parse_strict_bool(body.get("hybrid"), "hybrid", default=False)
         kv_cache = _parse_strict_bool(body.get("kv_cache"), "kv_cache", default=False)
         repo_map = _parse_strict_bool(body.get("repo_map"), "repo_map", default=False)
         redact = _parse_strict_bool(body.get("redact"), "redact", default=True)
@@ -3843,6 +3866,8 @@ class CtxpackRequestHandler(BaseHTTPRequestHandler):
             focus_hops=focus_hops,
             focus_direction=focus_direction,
             restrict_to_focus=False,
+            hybrid_monoliths=hybrid,
+            symbol_query=raw_query.strip() if isinstance(raw_query, str) and raw_query.strip() else None,
         )
 
         try:
@@ -3898,6 +3923,7 @@ class CtxpackRequestHandler(BaseHTTPRequestHandler):
             "model",
             "skeleton",
             "auto_skeleton",
+            "hybrid",
             "smart_rank",
             "kv_cache",
             "repo_map",
@@ -3942,6 +3968,7 @@ class CtxpackRequestHandler(BaseHTTPRequestHandler):
                 "Fields 'skeleton' and 'auto_skeleton' cannot both be true.",
             )
         smart_rank = _parse_strict_bool(body.get("smart_rank"), "smart_rank", default=False)
+        hybrid = _parse_strict_bool(body.get("hybrid"), "hybrid", default=False)
         kv_cache = _parse_strict_bool(body.get("kv_cache"), "kv_cache", default=False)
         repo_map = _parse_strict_bool(body.get("repo_map"), "repo_map", default=False)
         redact = _parse_strict_bool(body.get("redact"), "redact", default=True)

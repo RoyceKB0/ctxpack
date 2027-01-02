@@ -562,6 +562,58 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                 "additionalProperties": False,
             },
         },
+        {
+            "name": "ctxpack_symbols",
+            "description": (
+                "Index intra-file symbols or slice a monolith file into focal full-code "
+                "symbols, call-graph neighbors, and sibling skeletons within a token budget."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Relative workspace path to the target source file.",
+                    },
+                    "targets": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "Symbol names, 'Class.method' selectors, or wildcards to keep in full."
+                        ),
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "BM25 query used to rank focal symbols inside the file.",
+                    },
+                    "hops": {
+                        "type": "integer",
+                        "description": "Intra-file call-graph hops around focal symbols (0-5, default 1).",
+                    },
+                    "direction": {
+                        "type": "string",
+                        "enum": ["both", "callees", "callers"],
+                        "description": "Call-graph traversal direction (default 'both').",
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["slice", "list", "mermaid"],
+                        "description": "Operation mode: 'slice' (default), 'list', or 'mermaid'.",
+                    },
+                    "budget": {
+                        "type": "integer",
+                        "description": "Optional positive token budget cap.",
+                    },
+                    "output_format": {
+                        "type": "string",
+                        "enum": ["markdown", "xml", "json"],
+                        "description": "Output format: 'markdown' (default), 'xml', or 'json'.",
+                    },
+                },
+                "required": ["path"],
+                "additionalProperties": False,
+            },
+        },
     ]
 
 
@@ -1370,6 +1422,99 @@ class CtxpackMcpServer:
         )
         return self._make_bounded_tool_result(result.rendered, is_error=False)
 
+    def _tool_symbols(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        from ctxpack.symbols import (
+            SymbolDirection,
+            build_symbol_graph,
+            format_symbol_list,
+            slice_file_symbols,
+        )
+
+        self._check_allowed_arguments("ctxpack_symbols", arguments)
+        raw_path = arguments.get("path")
+        target_file = self._resolve_sandboxed_path(raw_path, allow_root=False)
+        if target_file.is_dir():
+            raise _ToolExecutionError(
+                f"Expected a source file for 'path', got directory: '{raw_path}'."
+            )
+        if not target_file.is_file():
+            raise _ToolExecutionError(f"Source file does not exist: '{raw_path}'.")
+
+        raw_targets = arguments.get("targets")
+        targets: list[str] = []
+        if raw_targets is not None:
+            if not isinstance(raw_targets, list) or not all(
+                isinstance(x, str) and x.strip() for x in raw_targets
+            ):
+                raise _ToolExecutionError(
+                    "Argument 'targets' must be an array of non-empty symbol strings."
+                )
+            targets = [x.strip() for x in raw_targets]
+
+        raw_query = arguments.get("query")
+        query: str | None = None
+        if raw_query is not None:
+            if not isinstance(raw_query, str):
+                raise _ToolExecutionError("Argument 'query' must be a string.")
+            query = raw_query
+
+        raw_hops = arguments.get("hops", 1)
+        hops = 1
+        if raw_hops is not None:
+            if isinstance(raw_hops, bool) or not isinstance(raw_hops, int):
+                raise _ToolExecutionError("Argument 'hops' must be an integer between 0 and 5.")
+            if raw_hops < 0 or raw_hops > 5:
+                raise _ToolExecutionError("Argument 'hops' must be between 0 and 5.")
+            hops = raw_hops
+
+        raw_dir = arguments.get("direction", "both")
+        direction: SymbolDirection = "both"
+        if raw_dir is not None:
+            if not isinstance(raw_dir, str) or raw_dir not in ("both", "callees", "callers"):
+                raise _ToolExecutionError(
+                    "Argument 'direction' must be 'both', 'callees', or 'callers'."
+                )
+            direction = raw_dir  # type: ignore[assignment]
+
+        raw_mode = arguments.get("mode", "slice")
+        mode = "slice"
+        if raw_mode is not None:
+            if not isinstance(raw_mode, str) or raw_mode not in ("slice", "list", "mermaid"):
+                raise _ToolExecutionError(
+                    "Argument 'mode' must be 'slice', 'list', or 'mermaid'."
+                )
+            mode = raw_mode
+
+        budget = self._validate_budget_arg(arguments.get("budget"))
+        output_format = _validate_output_format(arguments.get("output_format"))
+
+        rel_display = target_file.relative_to(self.root).as_posix()
+        raw_content = target_file.read_text(encoding="utf-8", errors="replace")
+
+        if mode in ("list", "mermaid"):
+            redacted = redact_secrets(raw_content, file_path=rel_display).text
+            graph = build_symbol_graph(redacted, file_path=rel_display)
+            if mode == "list":
+                return self._make_bounded_tool_result(
+                    format_symbol_list(graph, as_json=True), is_error=False
+                )
+            return self._make_bounded_tool_result(
+                graph.render_mermaid(focus=targets), is_error=False
+            )
+
+        res = slice_file_symbols(
+            raw_content,
+            targets=targets,
+            query=query,
+            hops=hops,
+            direction=direction,
+            budget=budget,
+            file_path=rel_display,
+            redact=True,
+            output_format=output_format,
+        )
+        return self._make_bounded_tool_result(res.rendered, is_error=False)
+
     # ------------------------------------------------------------------
     # JSON-RPC method handlers
     # ------------------------------------------------------------------
@@ -1435,6 +1580,8 @@ class CtxpackMcpServer:
                 return self._tool_diff(arguments)
             if tool_name == "ctxpack_delta":
                 return self._tool_delta(arguments)
+            if tool_name == "ctxpack_symbols":
+                return self._tool_symbols(arguments)
         except _ToolExecutionError as exc:
             return self._make_bounded_tool_result(f"Error: {exc}", is_error=True)
         except (OSError, ValueError) as exc:

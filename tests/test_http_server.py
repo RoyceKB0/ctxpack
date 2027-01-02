@@ -746,6 +746,19 @@ class TestCtxpackHttpRestAndOpenApi(unittest.TestCase):
         self.assertEqual(st_get_mcp, 405)
         self.assertIn("POST", get_mcp_hdrs["allow"])
 
+        # Malformed JSON on /mcp returns JSON-RPC 2.0 -32700 Parse error frame without crashing
+        st_parse_err, _, raw_parse_err = _http_request(
+            self.port,
+            "POST",
+            "/mcp",
+            body=b"{malformed_jsonrpc",
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_parse_err, 200)
+        parsed_err = json.loads(raw_parse_err.decode("utf-8"))
+        self.assertEqual(parsed_err["jsonrpc"], "2.0")
+        self.assertEqual(parsed_err["error"]["code"], -32700)
+
     def test_mcp_jsonrpc_batches_and_notification_only_batch(self) -> None:
         # Mixed request + notification batch returns array with only the request response
         st_batch, _, batch_resp = _json_post(
