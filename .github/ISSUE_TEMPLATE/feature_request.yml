@@ -1,0 +1,49 @@
+name: Feature Request
+description: Propose a new language skeletonizer, compaction format, CLI flag, MCP/HTTP capability, or Studio workflow
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        `ctxpack` maintains a strict **zero-runtime-dependency** contract (Python 3.10+ standard library only). Proposals that fit cleanly within stdlib modules are especially welcome!
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Feature Category
+      description: Which subsystem does this proposal enhance?
+      options:
+        - "New Language Skeletonizer or Data/Notebook Compactor"
+        - "Context Ranking, Token Estimation, or KV-Cache Ordering"
+        - "Multi-Turn Delta Packing, Caching, or File Watching"
+        - "HTTP REST API / OpenAPI 3.1 / SSE Streaming"
+        - "MCP Server Tools, Resources, or Prompts"
+        - "GitHub Action (action.yml) or CI Integration"
+        - "Context Window Studio (Interactive Web Workbench)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement & Use Case
+      description: What context-window bottleneck, LLM workflow friction, or CI automation gap are you solving?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed CLI / API / UX Design
+      description: Sketch the desired CLI flags, Python SDK signature, HTTP/MCP schema, or sample input -> compacted output transformation.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Architectural Alignment
+      options:
+        - label: This feature can be implemented purely with the Python 3.10+ standard library (zero third-party runtime dependencies).
+          required: true

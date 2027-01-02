@@ -1,0 +1,458 @@
+name: "ctxpack — Context Window, PR Diff & Secret Audit"
+description: "Zero-dependency codebase token profiler, surgical PR diff context bundler, and pre-merge secret scanner"
+author: "RoyceKB0"
+
+branding:
+  icon: "package"
+  color: "blue"
+
+inputs:
+  mode:
+    description: "Execution mode: 'bundle' (full/auto-skeleton context pack), 'diff' (surgical PR diff context), 'tree' (token treemap & window fill profile), or 'audit-secrets' (pre-merge credential gate)"
+    required: false
+    default: "bundle"
+  path:
+    description: "Target repository or workspace subdirectory path to analyze"
+    required: false
+    default: "."
+  window:
+    description: "Target LLM context window shorthand or model profile (e.g. '128k', '200k', 'claude-sonnet-4', 'gpt-4o')"
+    required: false
+    default: "128k"
+  budget:
+    description: "Explicit token budget override (e.g. '32k', '64000'); overrides window budget calculation when non-empty"
+    required: false
+    default: ""
+  auto-skeleton:
+    description: "Automatically degrade lower-priority files to AST/structural skeletons to fit within the token budget ('true' or 'false')"
+    required: false
+    default: "true"
+  audit-secrets:
+    description: "Run pre-merge secret detection gate and fail the step if credentials are found ('true' or 'false')"
+    required: false
+    default: "true"
+  diff-rev:
+    description: "Git revision range for 'diff' mode (e.g. 'origin/main...HEAD' or 'HEAD~1..HEAD')"
+    required: false
+    default: ""
+  output-file:
+    description: "Destination path for the generated context artifact in 'bundle' and 'diff' modes"
+    required: false
+    default: "ctxpack-bundle.md"
+  write-summary:
+    description: "Append a Markdown Token Treemap & Context Window Fill Report to GITHUB_STEP_SUMMARY ('true' or 'false')"
+    required: false
+    default: "true"
+
+outputs:
+  bundle-path:
+    description: "Resolved path to the generated context bundle file ('bundle' and 'diff' modes; empty for 'tree' and 'audit-secrets')"
+    value: ${{ steps.ctxpack.outputs.bundle-path }}
+  total-tokens:
+    description: "Estimated BPE token count for the generated bundle ('bundle'/'diff') or profiled workspace ('tree'/'audit-secrets')"
+    value: ${{ steps.ctxpack.outputs.total-tokens }}
+  total-files:
+    description: "Total number of files packed in the bundle ('bundle'/'diff') or scanned in the workspace ('tree'/'audit-secrets')"
+    value: ${{ steps.ctxpack.outputs.total-files }}
+  secrets-found:
+    description: "Number of credential or secret matches detected across scanned workspace files"
+    value: ${{ steps.ctxpack.outputs.secrets-found }}
+
+runs:
+  using: "composite"
+  steps:
+    - id: ctxpack
+      name: Run ctxpack context profiler, bundler & secret gate
+      shell: bash
+      env:
+        CTXPACK_ACTION_PATH: ${{ github.action_path }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_WINDOW: ${{ inputs.window }}
+        INPUT_BUDGET: ${{ inputs.budget }}
+        INPUT_AUTO_SKELETON: ${{ inputs.auto-skeleton }}
+        INPUT_AUDIT_SECRETS: ${{ inputs.audit-secrets }}
+        INPUT_DIFF_REV: ${{ inputs.diff-rev }}
+        INPUT_OUTPUT_FILE: ${{ inputs.output-file }}
+        INPUT_WRITE_SUMMARY: ${{ inputs.write-summary }}
+      run: |
+        set -euo pipefail
+
+        PYTHON_BIN=""
+        for candidate in python3 python; do
+          if command -v "$candidate" >/dev/null 2>&1; then
+            if "$candidate" -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >/dev/null 2>&1; then
+              PYTHON_BIN="$candidate"
+              break
+            fi
+          fi
+        done
+
+        if [ -z "$PYTHON_BIN" ]; then
+          echo "::error::ctxpack requires Python 3.10 or newer on PATH." >&2
+          exit 1
+        fi
+
+        ACTION_ROOT="${CTXPACK_ACTION_PATH:-${GITHUB_ACTION_PATH:-.}}"
+        export PYTHONPATH="${ACTION_ROOT}/src${PYTHONPATH:+:$PYTHONPATH}"
+        export PYTHONUTF8="1"
+        export PYTHONIOENCODING="utf-8"
+
+        "$PYTHON_BIN" - <<'PY'
+        from __future__ import annotations
+
+        import os
+        from pathlib import Path
+        import subprocess
+        import sys
+
+        action_root = (
+            os.environ.get("CTXPACK_ACTION_PATH")
+            or os.environ.get("GITHUB_ACTION_PATH")
+            or ""
+        )
+        if action_root:
+            src_path = str(Path(action_root).resolve() / "src")
+            if src_path not in sys.path:
+                sys.path.insert(0, src_path)
+
+        from ctxpack import __version__
+        from ctxpack.git_ctx import build_diff_bundle
+        from ctxpack.models import (
+            compute_window_budget,
+            evaluate_window_fill,
+            parse_token_spec,
+        )
+        from ctxpack.packer import PackOptions, pack_repository
+        from ctxpack.redactor import audit_files_for_secrets
+        from ctxpack.scanner import scan_repository
+        from ctxpack.tokenizer import profile_files
+
+        VALID_MODES = ("bundle", "diff", "tree", "audit-secrets")
+
+
+        def _parse_bool(raw: str, name: str, default: bool) -> bool:
+            cleaned = raw.strip().lower()
+            if not cleaned:
+                return default
+            if cleaned in ("true", "1", "yes", "on"):
+                return True
+            if cleaned in ("false", "0", "no", "off"):
+                return False
+            raise ValueError(
+                f"Invalid boolean input for {name}: {raw!r} (expected 'true' or 'false')"
+            )
+
+
+        def _resolve_budget(raw_budget: str, raw_window: str) -> tuple[int, str]:
+            budget_str = raw_budget.strip()
+            if budget_str:
+                tokens = parse_token_spec(budget_str)
+                return tokens, f"{tokens:,} tokens (explicit budget)"
+
+            window_str = raw_window.strip() or "128k"
+            try:
+                tokens = compute_window_budget(window=window_str)
+                return tokens, f"{window_str} window ({tokens:,} input budget)"
+            except ValueError:
+                tokens = compute_window_budget(model=window_str)
+                return tokens, f"{window_str} profile ({tokens:,} input budget)"
+
+
+        def _resolve_default_diff_rev(target_dir: Path, raw_rev: str) -> str | None:
+            explicit = raw_rev.strip()
+            if explicit:
+                return explicit
+            base_ref = os.environ.get("GITHUB_BASE_REF", "").strip()
+            if base_ref:
+                candidate = f"origin/{base_ref}...HEAD"
+                probe = subprocess.run(
+                    ["git", "rev-parse", "--verify", f"origin/{base_ref}"],
+                    cwd=str(target_dir),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if probe.returncode == 0:
+                    return candidate
+            return None
+
+
+        def _bar(share: float, width: int = 12) -> str:
+            clamped = max(0.0, min(1.0, share))
+            filled = round(clamped * width)
+            return ("█" * filled) + ("░" * (width - filled))
+
+
+        def _escape_cell(text: str) -> str:
+            return text.replace("|", "\\|").replace("\r", "").replace("\n", " ")
+
+
+        def _write_github_outputs(values: dict[str, str]) -> None:
+            out_file = os.environ.get("GITHUB_OUTPUT", "").strip()
+            if not out_file:
+                return
+            out_path = Path(out_file)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            with out_path.open("a", encoding="utf-8") as fh:
+                for key, val in values.items():
+                    clean_val = str(val).replace("\r", "").replace("\n", "")
+                    fh.write(f"{key}={clean_val}\n")
+
+
+        def _append_step_summary(markdown_text: str) -> None:
+            summary_file = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+            if not summary_file:
+                return
+            summary_path = Path(summary_file)
+            summary_path.parent.mkdir(parents=True, exist_ok=True)
+            with summary_path.open("a", encoding="utf-8") as fh:
+                fh.write(markdown_text)
+
+
+        def main() -> int:
+            mode = (os.environ.get("INPUT_MODE") or "bundle").strip().lower()
+            if mode not in VALID_MODES:
+                print(
+                    f"::error::Unsupported ctxpack mode {mode!r}. "
+                    f"Expected one of: {', '.join(VALID_MODES)}",
+                    file=sys.stderr,
+                )
+                return 1
+
+            raw_path = (os.environ.get("INPUT_PATH") or ".").strip() or "."
+            target_path = Path(raw_path).resolve()
+            if not target_path.exists():
+                print(
+                    f"::error::Target workspace path does not exist: {raw_path}",
+                    file=sys.stderr,
+                )
+                return 1
+
+            try:
+                auto_skeleton = _parse_bool(
+                    os.environ.get("INPUT_AUTO_SKELETON", "true"),
+                    "auto-skeleton",
+                    True,
+                )
+                audit_secrets_gate = _parse_bool(
+                    os.environ.get("INPUT_AUDIT_SECRETS", "true"),
+                    "audit-secrets",
+                    True,
+                )
+                write_summary = _parse_bool(
+                    os.environ.get("INPUT_WRITE_SUMMARY", "true"),
+                    "write-summary",
+                    True,
+                )
+                effective_budget, budget_label = _resolve_budget(
+                    os.environ.get("INPUT_BUDGET", ""),
+                    os.environ.get("INPUT_WINDOW", "128k"),
+                )
+            except ValueError as exc:
+                print(f"::error::{exc}", file=sys.stderr)
+                return 1
+
+            output_file_raw = (
+                os.environ.get("INPUT_OUTPUT_FILE") or "ctxpack-bundle.md"
+            ).strip() or "ctxpack-bundle.md"
+
+            scan_dir = target_path if target_path.is_dir() else target_path.parent
+            scanned_files = scan_repository(target_path)
+            token_profile = profile_files(scanned_files)
+            secret_matches = audit_files_for_secrets(scanned_files)
+            secrets_found = len(secret_matches)
+
+            bundle_path_str = ""
+            reported_tokens = token_profile.total_tokens
+            reported_files = token_profile.total_files
+            mode_detail_lines: list[str] = []
+
+            if mode == "bundle":
+                pack_res = pack_repository(
+                    target_path,
+                    PackOptions(
+                        budget=effective_budget,
+                        auto_skeleton=auto_skeleton,
+                        smart_rank=True,
+                        kv_cache_order=True,
+                        include_repo_map=True,
+                        redact=True,
+                    ),
+                )
+                out_path = Path(output_file_raw)
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(pack_res.rendered, encoding="utf-8")
+                bundle_path_str = str(out_path)
+                reported_tokens = pack_res.total_tokens
+                reported_files = len(pack_res.entries)
+                mode_detail_lines = [
+                    "### Packed Bundle Breakdown",
+                    "",
+                    f"- **Artifact**: `{_escape_cell(bundle_path_str)}`",
+                    f"- **Packed Files**: `{len(pack_res.entries)}` (`{pack_res.full_count}` full, `{pack_res.skeleton_count}` skeleton) | **Omitted**: `{len(pack_res.omitted_files)}`",
+                    f"- **Bundle Tokens**: `{pack_res.total_tokens:,}` / `{effective_budget:,}` budget (raw workspace: `{pack_res.original_repo_tokens:,}` tokens)",
+                    f"- **Redacted Secrets in Bundle**: `{pack_res.redaction_count}`",
+                    "",
+                ]
+            elif mode == "diff":
+                diff_rev = _resolve_default_diff_rev(
+                    scan_dir,
+                    os.environ.get("INPUT_DIFF_REV", ""),
+                )
+                try:
+                    diff_res = build_diff_bundle(
+                        scan_dir,
+                        rev=diff_rev,
+                        budget=effective_budget,
+                        include_skeleton=auto_skeleton,
+                        redact=True,
+                        output_format="markdown",
+                    )
+                except Exception as exc:
+                    print(f"::error::Failed to build git diff bundle: {exc}", file=sys.stderr)
+                    return 1
+                out_path = Path(output_file_raw)
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(diff_res.rendered, encoding="utf-8")
+                bundle_path_str = str(out_path)
+                reported_tokens = diff_res.total_tokens
+                reported_files = len(diff_res.entries)
+                surgical_count = sum(1 for e in diff_res.entries if e.mode == "surgical")
+                patch_only_count = sum(1 for e in diff_res.entries if e.mode == "patch_only")
+                rev_display = diff_rev or "working-tree / HEAD"
+                mode_detail_lines = [
+                    "### Surgical PR Diff Breakdown",
+                    "",
+                    f"- **Artifact**: `{_escape_cell(bundle_path_str)}`",
+                    f"- **Revision Range**: `{_escape_cell(rev_display)}`",
+                    f"- **Changed Files Packed**: `{len(diff_res.entries)}` (`{surgical_count}` surgical, `{patch_only_count}` patch-only) | **Omitted**: `{len(diff_res.omitted_files)}`",
+                    f"- **Diff Bundle Tokens**: `{diff_res.total_tokens:,}` / `{effective_budget:,}` budget",
+                    f"- **Redacted Secrets in Diff**: `{diff_res.redaction_count}`",
+                    "",
+                ]
+
+            _write_github_outputs(
+                {
+                    "bundle-path": bundle_path_str,
+                    "total-tokens": str(reported_tokens),
+                    "total-files": str(reported_files),
+                    "secrets-found": str(secrets_found),
+                }
+            )
+
+            enforce_secret_gate = audit_secrets_gate or (mode == "audit-secrets")
+            if enforce_secret_gate:
+                secret_status = (
+                    "PASS (0 findings)"
+                    if secrets_found == 0
+                    else f"FAIL ({secrets_found} finding{'s' if secrets_found != 1 else ''})"
+                )
+            else:
+                secret_status = f"ADVISORY ({secrets_found} detected; gate disabled)"
+
+            summary_lines: list[str] = [
+                f"## ctxpack v{__version__} — Context Window & Security Report",
+                "",
+                "| Metric | Value |",
+                "| :--- | :--- |",
+                f"| **Mode** | `{mode}` |",
+                f"| **Workspace Footprint** | `{token_profile.total_tokens:,}` tokens across `{token_profile.total_files:,}` files (`{token_profile.total_lines:,}` lines) |",
+                f"| **Target Budget** | `{_escape_cell(budget_label)}` |",
+                f"| **Output Tokens / Files** | `{reported_tokens:,}` tokens / `{reported_files:,}` files |",
+                f"| **Secret Audit Gate** | **{secret_status}** |",
+                "",
+            ]
+
+            if mode_detail_lines:
+                summary_lines.extend(mode_detail_lines)
+
+            if token_profile.per_directory:
+                summary_lines.extend(
+                    [
+                        "### Token Treemap by Directory",
+                        "",
+                        "| Directory | Files | Tokens | Share | Distribution |",
+                        "| :--- | ---: | ---: | ---: | :--- |",
+                    ]
+                )
+                for grp in token_profile.per_directory[:10]:
+                    pct = grp.share * 100.0
+                    summary_lines.append(
+                        f"| `{_escape_cell(grp.name)}` | {grp.file_count:,} | {grp.tokens:,} | {pct:5.1f}% | `{_bar(grp.share)}` |"
+                    )
+                summary_lines.append("")
+
+            if token_profile.per_language:
+                summary_lines.extend(
+                    [
+                        "### Token Breakdown by Language",
+                        "",
+                        "| Language | Files | Tokens | Share |",
+                        "| :--- | ---: | ---: | ---: |",
+                    ]
+                )
+                for lang_grp in token_profile.per_language[:8]:
+                    pct = lang_grp.share * 100.0
+                    summary_lines.append(
+                        f"| `{_escape_cell(lang_grp.name)}` | {lang_grp.file_count:,} | {lang_grp.tokens:,} | {pct:5.1f}% |"
+                    )
+                summary_lines.append("")
+
+            fill_reports = evaluate_window_fill(token_profile.total_tokens)
+            summary_lines.extend(
+                [
+                    "### Context Window Fill Report",
+                    "",
+                    "| Model Profile | Window | Output Reserve | Fill % | Status | Recommended Strategy |",
+                    "| :--- | ---: | ---: | ---: | :--- | :--- |",
+                ]
+            )
+            for rep in fill_reports:
+                pct = min(999.9, rep.fill_ratio * 100.0)
+                pct_str = ">999%" if rep.fill_ratio * 100.0 > 999.9 else f"{pct:.1f}%"
+                status_str = "FITS" if rep.fits else "OVER"
+                summary_lines.append(
+                    f"| `{rep.model_id}` | {rep.context_window:,} | {rep.reserved_output:,} | {pct_str} | **{status_str}** | `{rep.recommended_mode}` |"
+                )
+            summary_lines.append("")
+
+            if secret_matches:
+                summary_lines.extend(
+                    [
+                        "### Secret Audit Findings (Masked)",
+                        "",
+                        "| File | Line | Rule | Masked Preview |",
+                        "| :--- | ---: | :--- | :--- |",
+                    ]
+                )
+                for match in secret_matches[:25]:
+                    summary_lines.append(
+                        f"| `{_escape_cell(match.file_path)}` | {match.line} | `{match.kind}` | `{_escape_cell(match.masked_preview)}` |"
+                    )
+                summary_lines.append("")
+
+            summary_doc = "\n".join(summary_lines) + "\n"
+            if write_summary:
+                _append_step_summary(summary_doc)
+
+            print(
+                f"ctxpack [{mode}]: tokens={reported_tokens:,} files={reported_files:,} "
+                f"secrets={secrets_found} artifact={bundle_path_str or '(none)'}"
+            )
+
+            if enforce_secret_gate and secrets_found > 0:
+                for match in secret_matches[:25]:
+                    print(
+                        f"::error file={match.file_path},line={match.line},col={match.column}::"
+                        f"ctxpack secret audit detected {match.kind} ({match.masked_preview})",
+                        file=sys.stderr,
+                    )
+                return 1
+
+            return 0
+
+
+        if __name__ == "__main__":
+            sys.exit(main())
+        PY

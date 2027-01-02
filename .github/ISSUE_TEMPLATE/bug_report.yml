@@ -1,0 +1,74 @@
+name: Bug Report
+description: Report a reproducible defect in the ctxpack CLI, Python SDK, HTTP/MCP server, Context Window Studio, or GitHub Action
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to file a bug report. For suspected security vulnerabilities (SSRF, path traversal, JSON/gzip DoS, or credential redaction bypasses), please use **[Private Vulnerability Reporting](https://github.com/RoyceKB0/ctxpack/security/advisories/new)** instead of a public issue.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Surface
+      description: Which part of ctxpack exhibited the issue?
+      options:
+        - "CLI (bundle / query / slice / diff / trace / split / delta / watch)"
+        - "AST Skeletonizer & Data/Notebook Compactor (code, JSON, CSV, SQL, .ipynb, .lean)"
+        - "HTTP Server & OpenAPI 3.1 (ctxpack serve)"
+        - "MCP Server — Stdio or Streamable HTTP (ctxpack mcp / POST /mcp)"
+        - "Remote Fetcher (ctxpack fetch / --include-url)"
+        - "GitHub Composite Action (uses: RoyceKB0/ctxpack@v1)"
+        - "Context Window Studio (docs/ Web UI)"
+        - "Python SDK / Configuration (.ctxpack.toml)"
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: ctxpack & Python Version
+      description: Output of `ctxpack --version` and `python --version`
+      placeholder: "ctxpack 1.5.0 / Python 3.12.7"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - "Linux (Ubuntu / Debian / Alpine / RHEL)"
+        - "macOS"
+        - "Windows (PowerShell / Git Bash / WSL)"
+        - "GitHub Actions Runner"
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproduction Steps
+      description: Exact CLI command, Python snippet, HTTP/MCP request, or workflow YAML that triggers the bug (please sanitize any real credentials).
+      render: shell
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: Describe what you expected to happen alongside the actual output, exit code, or traceback.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-Submission Checks
+      options:
+        - label: I confirmed this is not a sensitive security vulnerability (which belongs in Security Advisories).
+          required: true
+        - label: I removed any real API keys, tokens, or proprietary source code from the reproduction above.
+          required: true
