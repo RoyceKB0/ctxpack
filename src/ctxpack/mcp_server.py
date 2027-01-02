@@ -513,6 +513,55 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                 "additionalProperties": False,
             },
         },
+        {
+            "name": "ctxpack_delta",
+            "description": (
+                "Build a multi-turn incremental session delta bundle containing only "
+                "added, modified, deleted ([DELETED] tombstones), and 1-hop signature-impacted "
+                "dependent files relative to a workspace session manifest."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "manifest_path": {
+                        "type": "string",
+                        "description": (
+                            "Relative workspace path to the session manifest JSON file "
+                            "(for example '.ctxpack-manifest.json')."
+                        ),
+                    },
+                    "include_impacted_dependents": {
+                        "type": "boolean",
+                        "description": (
+                            "Include 1-hop dependent module skeletons when an imported file's "
+                            "public signature changed (default true)."
+                        ),
+                    },
+                    "update_manifest": {
+                        "type": "boolean",
+                        "description": (
+                            "Update the manifest file on disk with current workspace hashes "
+                            "after computing the delta (default false)."
+                        ),
+                    },
+                    "budget": {
+                        "type": "integer",
+                        "description": (
+                            "Optional positive token budget cap for the rendered delta bundle."
+                        ),
+                    },
+                    "output_format": {
+                        "type": "string",
+                        "enum": ["markdown", "xml", "json"],
+                        "description": (
+                            "Bundle serialization format: 'markdown' (default), 'xml', or 'json'."
+                        ),
+                    },
+                },
+                "required": ["manifest_path"],
+                "additionalProperties": False,
+            },
+        },
     ]
 
 
@@ -1288,6 +1337,39 @@ class CtxpackMcpServer:
         )
         return self._make_bounded_tool_result(result.rendered, is_error=False)
 
+    def _tool_delta(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        from ctxpack.delta import pack_delta_repository
+
+        self._check_allowed_arguments("ctxpack_delta", arguments)
+        raw_manifest = arguments.get("manifest_path")
+        manifest_file = self._resolve_sandboxed_path(raw_manifest, allow_root=False)
+        if not manifest_file.is_file():
+            raise _ToolExecutionError(f"Manifest file does not exist: '{raw_manifest}'.")
+
+        inc_raw = arguments.get("include_impacted_dependents", True)
+        include_deps = (
+            True
+            if inc_raw is None
+            else _validate_strict_bool(inc_raw, "include_impacted_dependents")
+        )
+        upd_raw = arguments.get("update_manifest", False)
+        update_manifest = (
+            False if upd_raw is None else _validate_strict_bool(upd_raw, "update_manifest")
+        )
+        budget = self._validate_budget_arg(arguments.get("budget"))
+        output_format = _validate_output_format(arguments.get("output_format"))
+
+        result = pack_delta_repository(
+            manifest_file,
+            self.root,
+            budget=budget,
+            include_impacted_dependents=include_deps,
+            redact=True,
+            output_format=output_format,
+            update_manifest=update_manifest,
+        )
+        return self._make_bounded_tool_result(result.rendered, is_error=False)
+
     # ------------------------------------------------------------------
     # JSON-RPC method handlers
     # ------------------------------------------------------------------
@@ -1351,6 +1433,8 @@ class CtxpackMcpServer:
                 return self._tool_trace(arguments)
             if tool_name == "ctxpack_diff":
                 return self._tool_diff(arguments)
+            if tool_name == "ctxpack_delta":
+                return self._tool_delta(arguments)
         except _ToolExecutionError as exc:
             return self._make_bounded_tool_result(f"Error: {exc}", is_error=True)
         except (OSError, ValueError) as exc:

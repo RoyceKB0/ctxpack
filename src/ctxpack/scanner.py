@@ -42,6 +42,7 @@ DEFAULT_LOCKFILES: frozenset[str] = frozenset(
         "bun.lockb",
         "bun.lock",
         "packages.lock.json",
+        ".ctxpack-cache.json",
     }
 )
 
@@ -155,6 +156,9 @@ LANGUAGE_BY_EXTENSION: dict[str, str] = {
     ".proto": "Protobuf",
     ".graphql": "GraphQL",
     ".gql": "GraphQL",
+    ".graphqls": "GraphQL",
+    ".ipynb": "Jupyter",
+    ".lean": "Lean",
 }
 
 LANGUAGE_BY_FILENAME: dict[str, str] = {

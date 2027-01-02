@@ -35,8 +35,12 @@ DATA_COMPACT_LANGUAGES: frozenset[str] = frozenset(
     {"JSON", "JSONL", "CSV", "TSV", "SQL", "YAML"}
 )
 
+SPECIAL_LANGUAGES: frozenset[str] = frozenset(
+    {"Jupyter", "Lean", "Protobuf", "GraphQL"}
+)
+
 SUPPORTED_SKELETON_LANGUAGES: frozenset[str] = frozenset(
-    {"Python"} | BRACE_LANGUAGES | DATA_COMPACT_LANGUAGES
+    {"Python"} | BRACE_LANGUAGES | DATA_COMPACT_LANGUAGES | SPECIAL_LANGUAGES
 )
 
 
@@ -926,6 +930,26 @@ def skeletonize(
             limits=data_limits,
             redact=False,
         ).content
+    elif lang in SPECIAL_LANGUAGES:
+        from ctxpack.json_limits import JsonLimitExceededError
+        from ctxpack.notebooks import skeletonize_special
+
+        try:
+            skel_text = skeletonize_special(
+                source,
+                file_path=file_path,
+                language=lang,
+                skeleton_code=True,
+                redact=False,
+            ).content
+        except JsonLimitExceededError as exc:
+            if exc.limit_kind == "invalid_json":
+                skel_text = source
+            else:
+                skel_text = (
+                    f"# [ctxpack: {lang} file exceeded JSON safety limit "
+                    f"({exc.limit_kind}: {exc.actual_value} > {exc.limit_value})]\n"
+                )
     else:
         skel_text = _skeletonize_brace_language(source, lang)
 

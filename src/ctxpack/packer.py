@@ -15,6 +15,7 @@ from ctxpack.skeleton import skeletonize, supports_skeleton
 from ctxpack.tokenizer import estimate_file_tokens, estimate_tokens
 
 if TYPE_CHECKING:
+    from ctxpack.cache import PackCache
     from ctxpack.data_compact import DataLimits
     from ctxpack.json_limits import JsonLimits
 
@@ -105,6 +106,8 @@ _FENCE_TAG_BY_LANGUAGE: dict[str, str] = {
     "Makefile": "makefile",
     "Protobuf": "protobuf",
     "GraphQL": "graphql",
+    "Jupyter": "python",
+    "Lean": "lean",
     "GitIgnore": "gitignore",
     "Text": "text",
 }
@@ -133,6 +136,7 @@ class PackOptions:
     git_hotspots: Mapping[str, float] | None = None
     json_limits: JsonLimits | None = None
     data_limits: DataLimits | None = None
+    cache: PackCache | None = None
 
 
 @dataclass(slots=True)
@@ -548,37 +552,60 @@ def pack_files(
             original_repo_tokens += estimate_file_tokens(f.rel_path, f.content, f.language)
             continue
 
-        if opts.redact:
-            red = redact_secrets(f.content, file_path=f.rel_path)
-            clean_text = red.text
-            file_redactions = red.total_count
-            total_redactions += file_redactions
-            for kind, cnt in red.counts_by_kind.items():
-                redactions_by_kind[kind] = redactions_by_kind.get(kind, 0) + cnt
-        else:
-            clean_text = f.content
-            file_redactions = 0
-
-        full_tok = estimate_file_tokens(f.rel_path, clean_text, f.language)
-        original_repo_tokens += full_tok
-
         need_skel = opts.skeleton or opts.auto_skeleton
         can_skel = False
-        skel_text = clean_text
-        skel_tok = full_tok
 
-        if need_skel and supports_skeleton(f.language):
-            sk = skeletonize(
-                clean_text,
-                file_path=f.rel_path,
-                language=f.language,
+        if opts.cache is not None:
+            clean_text, art = opts.cache.get_or_compute(
+                f,
+                redact=opts.redact,
+                compute_skeleton=need_skel,
                 json_limits=opts.json_limits,
                 data_limits=opts.data_limits,
             )
-            if sk.supported and sk.skeleton_tokens < full_tok:
+            file_redactions = art.redaction_count
+            total_redactions += file_redactions
+            for kind, cnt in art.redactions_by_kind.items():
+                redactions_by_kind[kind] = redactions_by_kind.get(kind, 0) + cnt
+            full_tok = art.redacted_tokens
+            original_repo_tokens += full_tok
+            if need_skel and art.can_skeletonize and art.skeleton_content is not None and art.skeleton_tokens < full_tok:
                 can_skel = True
-                skel_text = sk.content
-                skel_tok = sk.skeleton_tokens
+                skel_text = art.skeleton_content
+                skel_tok = art.skeleton_tokens
+            else:
+                skel_text = clean_text
+                skel_tok = full_tok
+        else:
+            if opts.redact:
+                red = redact_secrets(f.content, file_path=f.rel_path)
+                clean_text = red.text
+                file_redactions = red.total_count
+                total_redactions += file_redactions
+                for kind, cnt in red.counts_by_kind.items():
+                    redactions_by_kind[kind] = redactions_by_kind.get(kind, 0) + cnt
+            else:
+                clean_text = f.content
+                file_redactions = 0
+
+            full_tok = estimate_file_tokens(f.rel_path, clean_text, f.language)
+            original_repo_tokens += full_tok
+
+            skel_text = clean_text
+            skel_tok = full_tok
+
+            if need_skel and supports_skeleton(f.language):
+                sk = skeletonize(
+                    clean_text,
+                    file_path=f.rel_path,
+                    language=f.language,
+                    json_limits=opts.json_limits,
+                    data_limits=opts.data_limits,
+                )
+                if sk.supported and sk.skeleton_tokens < full_tok:
+                    can_skel = True
+                    skel_text = sk.content
+                    skel_tok = sk.skeleton_tokens
 
         prio = compute_file_priority(f, min_mtime=min_mt, max_mtime=max_mt)
 
@@ -771,4 +798,7 @@ def pack_repository(
         if hotspots:
             opts = replace(opts, git_hotspots=hotspots)
 
-    return pack_files(files, root_name=root_name, options=opts)
+    result = pack_files(files, root_name=root_name, options=opts)
+    if opts.cache is not None and opts.cache.cache_path is not None:
+        opts.cache.save()
+    return result

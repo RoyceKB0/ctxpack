@@ -20,3 +20,5 @@ ENV/
 .ruff_cache/
 .coverage
 htmlcov/
+.ctxpack-cache.json
+.ctxpack-manifest.json

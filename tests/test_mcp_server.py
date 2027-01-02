@@ -43,6 +43,7 @@ _EXPECTED_EIGHT_TOOLS = [
     "ctxpack_slice",
     "ctxpack_trace",
     "ctxpack_diff",
+    "ctxpack_delta",
 ]
 
 
@@ -264,7 +265,7 @@ class CtxpackMcpServerTests(unittest.TestCase):
             resp = server.handle_message({"jsonrpc": "2.0", "id": 10, "method": "tools/list"})
             assert isinstance(resp, dict)
             tools = resp["result"]["tools"]
-            self.assertEqual(len(tools), 8)
+            self.assertEqual(len(tools), 9)
             self.assertEqual([t["name"] for t in tools], _EXPECTED_EIGHT_TOOLS)
 
             for tool in tools:
@@ -1650,7 +1651,7 @@ class CtxpackMcpServerTests(unittest.TestCase):
             self.assertEqual(len(lines), 4)
             decoded = [json.loads(ln) for ln in lines]
             self.assertEqual([msg["id"] for msg in decoded], [1, 2, 3, 4])
-            self.assertEqual(len(decoded[2]["result"]["tools"]), 8)
+            self.assertEqual(len(decoded[2]["result"]["tools"]), 9)
 
     def test_serve_stdio_content_length_header_framing_with_multiline_unicode_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1781,6 +1782,46 @@ class CtxpackMcpServerTests(unittest.TestCase):
             scanned = scan_repository(path)
             self.assertEqual(len(scanned), 1)
             self.assertEqual(audit_files_for_secrets(scanned), [])
+
+    def test_tool_ctxpack_delta_roundtrip_and_path_traversal_rejection(self) -> None:
+        from ctxpack.delta import build_manifest_from_repository, save_manifest
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a.py").write_text("def greet() -> str:\n    return 'v1'\n", encoding="utf-8")
+            manifest = build_manifest_from_repository(root)
+            save_manifest(manifest, root / ".ctxpack-manifest.json")
+            (root / "a.py").write_text("def greet() -> str:\n    return 'v2'\n", encoding="utf-8")
+
+            server = CtxpackMcpServer(root)
+            ok_resp = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 91,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "ctxpack_delta",
+                        "arguments": {"manifest_path": ".ctxpack-manifest.json"},
+                    },
+                }
+            )
+            assert isinstance(ok_resp, dict)
+            self.assertFalse(ok_resp["result"].get("isError", False))
+            self.assertIn("a.py", ok_resp["result"]["content"][0]["text"])
+
+            escape_resp = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 92,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "ctxpack_delta",
+                        "arguments": {"manifest_path": "../../outside-manifest.json"},
+                    },
+                }
+            )
+            assert isinstance(escape_resp, dict)
+            self.assertTrue(escape_resp["result"]["isError"])
 
 
 if __name__ == "__main__":
