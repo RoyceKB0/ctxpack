@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
+import gzip
+import hashlib
 from http.client import HTTPConnection
 import json
 from pathlib import Path
+import re
 import tempfile
 import threading
 from typing import Any, Iterator
@@ -16,7 +19,10 @@ from ctxpack.http_server import (
     CtxpackHTTPServer,
     HttpServerLimits,
     build_openapi_spec,
+    client_accepts_gzip,
+    compute_strong_etag,
     create_http_server,
+    if_none_match_matches,
 )
 
 
@@ -211,9 +217,38 @@ class TestHttpServerLimitsAndFactory(unittest.TestCase):
         self.assertEqual(lim.rate_limit_burst, 30)
         self.assertEqual(lim.max_budget_cap, 2_000_000)
         self.assertEqual(lim.request_timeout_sec, 10.0)
+        self.assertEqual(lim.max_sse_events, 20)
         as_dict = lim.to_dict()
         self.assertEqual(as_dict["max_json_depth"], 24)
         self.assertEqual(as_dict["max_budget_cap"], 2_000_000)
+        self.assertEqual(as_dict["max_sse_events"], 20)
+
+    def test_max_sse_events_limit_validation(self) -> None:
+        with self.assertRaises(ValueError):
+            HttpServerLimits(max_sse_events=0)
+        with self.assertRaises(ValueError):
+            HttpServerLimits(max_sse_events=False)  # type: ignore[arg-type]
+
+    def test_unit_etag_and_gzip_negotiation_helpers(self) -> None:
+        tag = compute_strong_etag(b"hello ctxpack")
+        self.assertRegex(tag, r'^"[0-9a-f]{64}"$')
+        self.assertEqual(tag, f'"{hashlib.sha256(b"hello ctxpack").hexdigest()}"')
+
+        self.assertTrue(if_none_match_matches(tag, tag))
+        self.assertTrue(if_none_match_matches(f'"deadbeef", W/{tag}', tag))
+        self.assertTrue(if_none_match_matches("*", tag))
+        self.assertFalse(if_none_match_matches('"0000"', tag))
+        self.assertFalse(if_none_match_matches(None, tag))
+
+        self.assertTrue(client_accepts_gzip("gzip"))
+        self.assertTrue(client_accepts_gzip("br, deflate, gzip;q=0.7"))
+        self.assertTrue(client_accepts_gzip("x-gzip;q=1.0"))
+        self.assertTrue(client_accepts_gzip("*;q=0.5"))
+        self.assertFalse(client_accepts_gzip("gzip;q=0"))
+        self.assertFalse(client_accepts_gzip("gzip;q=0, *;q=1"))
+        self.assertFalse(client_accepts_gzip("gzip;q=invalid"))
+        self.assertFalse(client_accepts_gzip("br, identity"))
+        self.assertFalse(client_accepts_gzip(None))
 
     def test_invalid_limits_rejected(self) -> None:
         with self.assertRaises(ValueError):
@@ -328,10 +363,12 @@ class TestCtxpackHttpRestAndOpenApi(unittest.TestCase):
             "/api/v1/models",
             "/api/v1/graph",
             "/api/v1/audit-secrets",
+            "/api/v1/events",
             "/api/v1/bundle",
             "/api/v1/slice",
             "/api/v1/diff",
             "/api/v1/trace",
+            "/api/v1/delta",
             "/api/v1/json/compact",
             "/mcp",
             "/api/v1/mcp",
@@ -1199,6 +1236,428 @@ class TestHttpServerSecurityAndHardening(unittest.TestCase):
             self.assertEqual(st, 200)
             self.assertNotIn(fake_key, data["compacted_json"])
             self.assertIn("[REDACTED:", data["compacted_json"])
+
+
+def _parse_sse_frames(raw_sse: bytes) -> list[tuple[str, str, dict[str, Any]]]:
+    """Parse W3C Server-Sent Events bytes into `(id, event_type, json_data)` tuples."""
+    text = raw_sse.decode("utf-8")
+    blocks = [blk for blk in text.split("\n\n") if blk.strip()]
+    frames: list[tuple[str, str, dict[str, Any]]] = []
+    for blk in blocks:
+        ev_id = ""
+        ev_name = "message"
+        data_lines: list[str] = []
+        for line in blk.splitlines():
+            if line.startswith("id:"):
+                ev_id = line[3:].strip()
+            elif line.startswith("event:"):
+                ev_name = line[6:].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[5:].strip())
+        frames.append((ev_id, ev_name, json.loads("\n".join(data_lines))))
+    return frames
+
+
+class TestHttpServerV15CachingGzipSseAndDelta(unittest.TestCase):
+    """v1.5.0 HTTP transport tests: ETag/304, Accept-Encoding: gzip, SSE /api/v1/events, and POST /api/v1/delta."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.workspace = Path(self._tmp.name) / "v15_repo"
+        self.workspace.mkdir(parents=True, exist_ok=True)
+        _write_sample_workspace(self.workspace, with_docs=True)
+        # Make index.html > 512 bytes so static gzip compression can also be exercised
+        big_html = (
+            "<!doctype html><html><head><title>Context Window Studio v1.5</title></head><body>"
+            + ("<p>Zero-dependency context window engineering studio.</p>\n" * 16)
+            + "</body></html>\n"
+        )
+        (self.workspace / "docs" / "index.html").write_text(big_html, encoding="utf-8")
+        self.openapi_spec = build_openapi_spec()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_strong_sha256_etag_emitted_on_get_json_and_static_routes(self) -> None:
+        srv = create_http_server(self.workspace, port=0)
+        etag_re = re.compile(r'^"[0-9a-f]{64}"$')
+        with _running_server(srv):
+            for route in (
+                "/openapi.json",
+                "/api/v1/tree",
+                "/api/v1/models",
+                "/api/v1/graph",
+                "/index.html",
+                "/app.js",
+            ):
+                st, hdrs, raw = _http_request(srv.server_port, "GET", route)
+                self.assertEqual(st, 200, f"Expected 200 on {route}")
+                self.assertIn("etag", hdrs, f"Missing ETag on {route}")
+                self.assertRegex(hdrs["etag"], etag_re)
+                expected_tag = f'"{hashlib.sha256(raw).hexdigest()}"'
+                self.assertEqual(hdrs["etag"], expected_tag)
+
+    def test_if_none_match_returns_304_not_modified_with_empty_body(self) -> None:
+        srv = create_http_server(self.workspace, port=0)
+        with _running_server(srv):
+            for route in ("/openapi.json", "/api/v1/tree", "/index.html"):
+                st1, hdr1, raw1 = _http_request(srv.server_port, "GET", route)
+                self.assertEqual(st1, 200)
+                self.assertGreater(len(raw1), 50)
+                etag = hdr1["etag"]
+
+                st2, hdr2, raw2 = _http_request(
+                    srv.server_port,
+                    "GET",
+                    route,
+                    headers={"If-None-Match": etag},
+                )
+                self.assertEqual(st2, 304)
+                self.assertEqual(raw2, b"")
+                self.assertEqual(hdr2["etag"], etag)
+                self.assertIn("ratelimit-limit", hdr2)
+                self.assertIn("ratelimit-remaining", hdr2)
+                self.assertEqual(hdr2["x-content-type-options"], "nosniff")
+
+    def test_if_none_match_comma_list_weak_tag_wildcard_and_mismatch(self) -> None:
+        srv = create_http_server(self.workspace, port=0)
+        with _running_server(srv):
+            _, hdr1, _ = _http_request(srv.server_port, "GET", "/api/v1/models?tokens=64k")
+            etag = hdr1["etag"]
+
+            # Comma-separated list with weak W/ prefix matches -> 304
+            st_list, _, body_list = _http_request(
+                srv.server_port,
+                "GET",
+                "/api/v1/models?tokens=64k",
+                headers={"If-None-Match": f'"deadbeef00", W/{etag}, "other"'},
+            )
+            self.assertEqual(st_list, 304)
+            self.assertEqual(body_list, b"")
+
+            # Wildcard * matches -> 304
+            st_star, _, body_star = _http_request(
+                srv.server_port,
+                "GET",
+                "/api/v1/models?tokens=64k",
+                headers={"If-None-Match": "*"},
+            )
+            self.assertEqual(st_star, 304)
+            self.assertEqual(body_star, b"")
+
+            # Stale ETag returns fresh 200 payload
+            st_miss, _, body_miss = _http_request(
+                srv.server_port,
+                "GET",
+                "/api/v1/models?tokens=64k",
+                headers={"If-None-Match": '"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"'},
+            )
+            self.assertEqual(st_miss, 200)
+            self.assertGreater(len(body_miss), 100)
+
+    def test_accept_encoding_gzip_compresses_json_and_static_responses(self) -> None:
+        srv = create_http_server(self.workspace, port=0)
+        with _running_server(srv):
+            # Uncompressed baseline
+            st_plain, hdr_plain, raw_plain = _http_request(srv.server_port, "GET", "/openapi.json")
+            self.assertEqual(st_plain, 200)
+            self.assertNotIn("content-encoding", hdr_plain)
+            self.assertGreater(len(raw_plain), 2000)
+
+            # Gzipped GET /openapi.json
+            st_gz, hdr_gz, raw_gz = _http_request(
+                srv.server_port,
+                "GET",
+                "/openapi.json",
+                headers={"Accept-Encoding": "br, gzip;q=0.9, deflate"},
+            )
+            self.assertEqual(st_gz, 200)
+            self.assertEqual(hdr_gz["content-encoding"], "gzip")
+            self.assertIn("Accept-Encoding", hdr_gz["vary"])
+            self.assertLess(len(raw_gz), len(raw_plain))
+            self.assertEqual(hdr_gz["etag"], hdr_plain["etag"])
+            decompressed = gzip.decompress(raw_gz)
+            self.assertEqual(decompressed, raw_plain)
+            self.assertEqual(json.loads(decompressed.decode("utf-8"))["openapi"], "3.1.0")
+
+            # Gzipped static Studio /index.html (> 512 bytes)
+            st_html, hdr_html, raw_html_gz = _http_request(
+                srv.server_port,
+                "GET",
+                "/index.html",
+                headers={"Accept-Encoding": "gzip"},
+            )
+            self.assertEqual(st_html, 200)
+            self.assertEqual(hdr_html["content-encoding"], "gzip")
+            self.assertIn("Context Window Studio v1.5", gzip.decompress(raw_html_gz).decode("utf-8"))
+
+    def test_accept_encoding_gzip_skips_small_payloads_and_q_zero(self) -> None:
+        srv = create_http_server(self.workspace, port=0)
+        with _running_server(srv):
+            # /styles.css is < 512 bytes -> must remain uncompressed
+            st_small, hdr_small, raw_small = _http_request(
+                srv.server_port,
+                "GET",
+                "/styles.css",
+                headers={"Accept-Encoding": "gzip"},
+            )
+            self.assertEqual(st_small, 200)
+            self.assertLess(len(raw_small), 512)
+            self.assertNotIn("content-encoding", hdr_small)
+
+            # gzip;q=0 explicitly forbids gzip even on large /openapi.json
+            st_q0, hdr_q0, raw_q0 = _http_request(
+                srv.server_port,
+                "GET",
+                "/openapi.json",
+                headers={"Accept-Encoding": "gzip;q=0"},
+            )
+            self.assertEqual(st_q0, 200)
+            self.assertNotIn("content-encoding", hdr_q0)
+            self.assertEqual(json.loads(raw_q0.decode("utf-8"))["openapi"], "3.1.0")
+
+    def test_vary_combines_origin_and_accept_encoding(self) -> None:
+        srv = create_http_server(
+            self.workspace,
+            port=0,
+            cors_origins=("http://localhost:5173",),
+        )
+        with _running_server(srv):
+            st, hdr, raw_gz = _http_request(
+                srv.server_port,
+                "GET",
+                "/openapi.json",
+                headers={
+                    "Origin": "http://localhost:5173",
+                    "Accept-Encoding": "gzip",
+                },
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(hdr["access-control-allow-origin"], "http://localhost:5173")
+            self.assertEqual(hdr["content-encoding"], "gzip")
+            self.assertIn("Origin", hdr["vary"])
+            self.assertIn("Accept-Encoding", hdr["vary"])
+            self.assertEqual(json.loads(gzip.decompress(raw_gz).decode("utf-8"))["openapi"], "3.1.0")
+
+    def test_sse_events_single_snapshot_default(self) -> None:
+        srv = create_http_server(self.workspace, port=0)
+        with _running_server(srv):
+            st, hdrs, raw = _http_request(srv.server_port, "GET", "/api/v1/events")
+            self.assertEqual(st, 200)
+            self.assertIn("text/event-stream", hdrs["content-type"])
+            self.assertEqual(hdrs["cache-control"], "no-cache")
+            self.assertEqual(hdrs["x-content-type-options"], "nosniff")
+            self.assertIn("ratelimit-remaining", hdrs)
+
+            frames = _parse_sse_frames(raw)
+            self.assertEqual(len(frames), 1)
+            ev_id, ev_name, payload = frames[0]
+            self.assertEqual(ev_id, "1")
+            self.assertEqual(ev_name, "workspace_snapshot")
+            _assert_matches_openapi_schema(
+                self,
+                self.openapi_spec,
+                "WorkspaceSnapshotEvent",
+                payload,
+            )
+            self.assertEqual(payload["root"], "v15_repo")
+            self.assertGreaterEqual(payload["total_files"], 6)
+            self.assertGreater(payload["total_tokens"], 0)
+
+    def test_sse_events_multi_frame_and_max_sse_events_clamping(self) -> None:
+        limits = HttpServerLimits(max_sse_events=3)
+        srv = create_http_server(self.workspace, port=0, limits=limits)
+        with _running_server(srv):
+            st, _, raw = _http_request(
+                srv.server_port,
+                "GET",
+                "/api/v1/events?max_events=2&interval_ms=5",
+            )
+            self.assertEqual(st, 200)
+            frames = _parse_sse_frames(raw)
+            self.assertEqual(len(frames), 2)
+            self.assertEqual([f[0] for f in frames], ["1", "2"])
+            self.assertEqual([f[2]["sequence"] for f in frames], [1, 2])
+            self.assertEqual(frames[1][2]["max_events"], 2)
+
+            # Requesting max_events=50 clamps to limits.max_sse_events (3)
+            st_clamp, _, raw_clamp = _http_request(
+                srv.server_port,
+                "GET",
+                "/api/v1/events?max_events=50&interval_ms=0",
+            )
+            self.assertEqual(st_clamp, 200)
+            frames_clamp = _parse_sse_frames(raw_clamp)
+            self.assertEqual(len(frames_clamp), 3)
+            self.assertEqual(frames_clamp[-1][2]["max_events"], 3)
+
+    def test_sse_events_errors_head_and_method_guards(self) -> None:
+        srv = create_http_server(self.workspace, port=0)
+        with _running_server(srv):
+            self.assertEqual(
+                _http_request(srv.server_port, "GET", "/api/v1/events?max_events=0")[0],
+                400,
+            )
+            self.assertEqual(
+                _http_request(srv.server_port, "GET", "/api/v1/events?interval_ms=-5")[0],
+                400,
+            )
+            self.assertEqual(
+                _http_request(srv.server_port, "GET", "/api/v1/events?subpath=../")[0],
+                403,
+            )
+            st_head, _, body_head = _http_request(srv.server_port, "HEAD", "/api/v1/events")
+            self.assertEqual(st_head, 200)
+            self.assertEqual(body_head, b"")
+
+            st_post, _, _ = _json_post(srv.server_port, "/api/v1/events", {})
+            self.assertEqual(st_post, 405)
+
+    def test_post_delta_zero_changes_achieves_100_percent_savings(self) -> None:
+        srv = create_http_server(self.workspace, port=0)
+        with _running_server(srv):
+            # Turn 1: empty baseline discovers all workspace files and returns current_hashes
+            st1, _, turn1 = _json_post(
+                srv.server_port,
+                "/api/v1/delta",
+                {"baseline_hashes": {}},
+            )
+            self.assertEqual(st1, 200)
+            _assert_matches_openapi_schema(self, self.openapi_spec, "DeltaResponse", turn1)
+            self.assertGreaterEqual(turn1["metadata"]["added_count"], 6)
+            self.assertEqual(turn1["metadata"]["unchanged_count"], 0)
+
+            # Turn 2: unchanged workspace against Turn 1 hashes -> 0 changed, 100% savings
+            st2, _, turn2 = _json_post(
+                srv.server_port,
+                "/api/v1/delta",
+                {"baseline_hashes": turn1["current_hashes"]},
+            )
+            self.assertEqual(st2, 200)
+            _assert_matches_openapi_schema(self, self.openapi_spec, "DeltaResponse", turn2)
+            self.assertEqual(turn2["metadata"]["added_count"], 0)
+            self.assertEqual(turn2["metadata"]["modified_count"], 0)
+            self.assertEqual(turn2["metadata"]["deleted_count"], 0)
+            self.assertEqual(turn2["metadata"]["impacted_dependent_count"], 0)
+            self.assertGreaterEqual(turn2["metadata"]["unchanged_count"], 6)
+            self.assertEqual(turn2["metadata"]["savings_ratio"], 1.0)
+            self.assertEqual(turn2["entries"], [])
+
+    def test_post_delta_modified_added_deleted_and_impacted_dependents(self) -> None:
+        srv = create_http_server(self.workspace, port=0)
+        with _running_server(srv):
+            _, _, turn1 = _json_post(srv.server_port, "/api/v1/delta", {"baseline_hashes": {}})
+            baseline = dict(turn1["current_hashes"])
+            baseline["src/sample/obsolete_removed.py"] = "a" * 64
+
+            # Modify helpers.py (imported by engine.py) and add a brand-new module
+            (self.workspace / "src" / "sample" / "helpers.py").write_text(
+                "def normalize_amount(value: float, precision: int = 2) -> float:\n"
+                "    return round(max(0.0, value), precision)\n",
+                encoding="utf-8",
+            )
+            (self.workspace / "src" / "sample" / "audit_log.py").write_text(
+                "def record_event(msg: str) -> str:\n    return msg.strip()\n",
+                encoding="utf-8",
+            )
+
+            st2, _, delta = _json_post(
+                srv.server_port,
+                "/api/v1/delta",
+                {"baseline_hashes": baseline},
+            )
+            self.assertEqual(st2, 200)
+            _assert_matches_openapi_schema(self, self.openapi_spec, "DeltaResponse", delta)
+            self.assertEqual(delta["metadata"]["modified_count"], 1)
+            self.assertEqual(delta["metadata"]["added_count"], 1)
+            self.assertEqual(delta["metadata"]["deleted_count"], 1)
+            self.assertGreaterEqual(delta["metadata"]["impacted_dependent_count"], 1)
+            self.assertGreater(delta["metadata"]["savings_ratio"], 0.4)
+
+            by_path = {e["path"]: e for e in delta["entries"]}
+            self.assertEqual(by_path["src/sample/helpers.py"]["change_kind"], "modified")
+            self.assertEqual(by_path["src/sample/audit_log.py"]["change_kind"], "added")
+            self.assertEqual(by_path["src/sample/obsolete_removed.py"]["change_kind"], "deleted")
+            self.assertEqual(
+                by_path["src/sample/obsolete_removed.py"]["presentation"],
+                "tombstone",
+            )
+            self.assertEqual(
+                by_path["src/sample/engine.py"]["change_kind"],
+                "impacted_dependent",
+            )
+            self.assertEqual(by_path["src/sample/engine.py"]["presentation"], "skeleton")
+            self.assertIn("[DELETED]", delta["rendered"])
+
+    def test_post_delta_xml_json_formats_and_tight_budget_convergence(self) -> None:
+        srv = create_http_server(self.workspace, port=0)
+        with _running_server(srv):
+            st_xml, _, xml_res = _json_post(
+                srv.server_port,
+                "/api/v1/delta",
+                {"baseline_hashes": {}, "output_format": "xml"},
+            )
+            self.assertEqual(st_xml, 200)
+            self.assertIn("<delta_context", xml_res["rendered"])
+
+            st_json, _, json_res = _json_post(
+                srv.server_port,
+                "/api/v1/delta",
+                {"baseline_hashes": {}, "output_format": "json"},
+            )
+            self.assertEqual(st_json, 200)
+            parsed_rendered = json.loads(json_res["rendered"])
+            self.assertEqual(parsed_rendered["repository"], "v15_repo")
+
+            st_bud, _, bud_res = _json_post(
+                srv.server_port,
+                "/api/v1/delta",
+                {"baseline_hashes": {}, "budget": 140},
+            )
+            self.assertEqual(st_bud, 200)
+            self.assertLessEqual(bud_res["metadata"]["delta_tokens"], 140)
+
+    def test_post_delta_manifest_input_secret_redaction_and_error_guards(self) -> None:
+        fake_pat = "ghp_" + ("K4m5N6p7Q8" * 4)
+        (self.workspace / "src" / "sample" / "secret_cfg.py").write_text(
+            f'API_TOKEN = "{fake_pat}"\n',
+            encoding="utf-8",
+        )
+        srv = create_http_server(self.workspace, port=0)
+        with _running_server(srv):
+            st_ok, _, res = _json_post(
+                srv.server_port,
+                "/api/v1/delta",
+                {
+                    "manifest": {
+                        "version": "1.5.0",
+                        "root_name": "v15_repo",
+                        "files": {
+                            "README.md": {"sha256": "0" * 64, "tokens": 20, "language": "Markdown"}
+                        },
+                    }
+                },
+            )
+            self.assertEqual(st_ok, 200)
+            self.assertNotIn(fake_pat, res["rendered"])
+            self.assertIn("[REDACTED:", res["rendered"])
+            self.assertGreaterEqual(res["metadata"]["redactions"], 1)
+
+            # Missing baseline_hashes and manifest -> 400
+            self.assertEqual(_json_post(srv.server_port, "/api/v1/delta", {})[0], 400)
+
+            # Traversal in baseline_hashes key -> 403
+            self.assertEqual(
+                _json_post(
+                    srv.server_port,
+                    "/api/v1/delta",
+                    {"baseline_hashes": {"../outside.py": "a" * 64}},
+                )[0],
+                403,
+            )
+
+            # GET /api/v1/delta -> 405
+            self.assertEqual(_http_request(srv.server_port, "GET", "/api/v1/delta")[0], 405)
 
 
 if __name__ == "__main__":

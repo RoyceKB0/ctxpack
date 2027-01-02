@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+import gzip
+import hashlib
 import hmac
 import html
 from http import HTTPStatus
@@ -18,6 +20,7 @@ import threading
 import time
 from typing import Any, Literal, TextIO
 from urllib.parse import parse_qs, unquote, urlsplit
+from xml.sax.saxutils import escape as xml_escape, quoteattr as xml_quoteattr
 
 from ctxpack import __version__
 from ctxpack.git_ctx import build_diff_bundle
@@ -39,7 +42,7 @@ from ctxpack.packer import BundleFormat, FocusDirection, PackOptions, pack_repos
 from ctxpack.redactor import audit_files_for_secrets, redact_secrets
 from ctxpack.scanner import ScanOptions, ScannedFile, scan_repository
 from ctxpack.skeleton import skeletonize, supports_skeleton
-from ctxpack.tokenizer import TokenProfile, estimate_tokens, profile_files
+from ctxpack.tokenizer import TokenProfile, estimate_file_tokens, estimate_tokens, profile_files
 from ctxpack.trace import TraceOutputFormat, pack_trace_from_repo
 
 # Optional sibling enhancements loaded lazily/safely at runtime if installed in workspace.
@@ -52,6 +55,16 @@ try:
     from ctxpack import ranker as _ranker_mod  # type: ignore[attr-defined]
 except ImportError:
     _ranker_mod = None  # type: ignore[assignment]
+
+try:
+    from ctxpack import delta as _delta_mod  # type: ignore[attr-defined]
+except ImportError:
+    _delta_mod = None  # type: ignore[assignment]
+
+try:
+    from ctxpack import notebooks as _notebooks_mod  # type: ignore[attr-defined]
+except ImportError:
+    _notebooks_mod = None  # type: ignore[assignment]
 
 _VALID_BUNDLE_FORMATS: frozenset[str] = frozenset({"markdown", "xml", "json"})
 _VALID_DIRECTIONS: frozenset[str] = frozenset({"both", "deps", "dependents"})
@@ -73,6 +86,8 @@ _STATIC_MIME_OVERRIDES: dict[str, str] = {
 _READ_CHUNK_BYTES = 65_536
 _MAX_TRACKED_CLIENT_BUCKETS = 4_096
 _HARD_COMPACT_PARSE_DEPTH = 96
+_GZIP_MIN_BYTES = 512
+_ILLEGAL_XML_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 
 # ---------------------------------------------------------------------------
@@ -117,6 +132,7 @@ class HttpServerLimits:
     rate_limit_burst: int = 30
     max_budget_cap: int = 2_000_000
     request_timeout_sec: float = 10.0
+    max_sse_events: int = 20
 
     def __post_init__(self) -> None:
         int_Checks: tuple[tuple[str, int, int], ...] = (
@@ -129,6 +145,7 @@ class HttpServerLimits:
             ("rate_limit_per_minute", self.rate_limit_per_minute, 1),
             ("rate_limit_burst", self.rate_limit_burst, 1),
             ("max_budget_cap", self.max_budget_cap, 1),
+            ("max_sse_events", self.max_sse_events, 1),
         )
         for name, val, minimum in int_Checks:
             if isinstance(val, bool) or not isinstance(val, int) or val < minimum:
@@ -156,6 +173,7 @@ class HttpServerLimits:
             "rate_limit_burst": self.rate_limit_burst,
             "max_budget_cap": self.max_budget_cap,
             "request_timeout_sec": float(self.request_timeout_sec),
+            "max_sse_events": self.max_sse_events,
         }
 
 
@@ -901,6 +919,51 @@ def build_openapi_spec(*, host: str = "127.0.0.1", port: int = 8765) -> dict[str
                     },
                 }
             },
+            "/api/v1/events": {
+                "get": {
+                    "operationId": "streamWorkspaceEvents",
+                    "summary": "Stream bounded Server-Sent Events (SSE) workspace token snapshots",
+                    "parameters": [
+                        {
+                            "name": "max_events",
+                            "in": "query",
+                            "required": False,
+                            "schema": {"type": "integer", "minimum": 1, "maximum": 20, "default": 1},
+                        },
+                        {
+                            "name": "interval_ms",
+                            "in": "query",
+                            "required": False,
+                            "schema": {"type": "integer", "minimum": 0, "maximum": 2000, "default": 50},
+                        },
+                        {
+                            "name": "subpath",
+                            "in": "query",
+                            "required": False,
+                            "schema": {"type": "string", "default": "."},
+                        },
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "SSE stream emitting event: workspace_snapshot JSON frames",
+                            "content": {
+                                "text/event-stream": {"schema": {"type": "string"}},
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/WorkspaceSnapshotEvent"}
+                                },
+                            },
+                        },
+                        "400": common_error_responses["400"],
+                        "401": common_error_responses["401"],
+                        "403": common_error_responses["403"],
+                        "404": {
+                            "description": "Workspace subpath does not exist",
+                            "content": {"application/json": {"schema": err_ref}},
+                        },
+                        "429": common_error_responses["429"],
+                    },
+                }
+            },
             "/api/v1/bundle": {
                 "post": {
                     "operationId": "createBundle",
@@ -1026,6 +1089,31 @@ def build_openapi_spec(*, host: str = "127.0.0.1", port: int = 8765) -> dict[str
                     },
                 }
             },
+            "/api/v1/delta": {
+                "post": {
+                    "operationId": "createSessionDelta",
+                    "summary": "Pack minimal multi-turn session delta containing only changed/added/deleted files and impacted dependents",
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/DeltaRequest"}
+                            }
+                        },
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Multi-turn context delta bundle and token savings telemetry",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/DeltaResponse"}
+                                }
+                            },
+                        },
+                        **common_error_responses,
+                    },
+                }
+            },
             "/mcp": {"post": mcp_post_op},
             "/api/v1/mcp": {
                 "post": {
@@ -1056,6 +1144,7 @@ def build_openapi_spec(*, host: str = "127.0.0.1", port: int = 8765) -> dict[str
                         "rate_limit_burst",
                         "max_budget_cap",
                         "request_timeout_sec",
+                        "max_sse_events",
                     ],
                     "properties": {
                         "max_request_body_bytes": {"type": "integer", "minimum": 1},
@@ -1068,6 +1157,7 @@ def build_openapi_spec(*, host: str = "127.0.0.1", port: int = 8765) -> dict[str
                         "rate_limit_burst": {"type": "integer", "minimum": 1},
                         "max_budget_cap": {"type": "integer", "minimum": 1},
                         "request_timeout_sec": {"type": "number", "exclusiveMinimum": 0},
+                        "max_sse_events": {"type": "integer", "minimum": 1},
                     },
                     "additionalProperties": False,
                 },
@@ -1788,6 +1878,151 @@ def build_openapi_spec(*, host: str = "127.0.0.1", port: int = 8765) -> dict[str
                     },
                     "additionalProperties": False,
                 },
+                "WorkspaceSnapshotEvent": {
+                    "type": "object",
+                    "required": [
+                        "sequence",
+                        "max_events",
+                        "timestamp",
+                        "root",
+                        "subpath",
+                        "total_tokens",
+                        "total_files",
+                        "total_lines",
+                        "total_bytes",
+                        "top_directories",
+                    ],
+                    "properties": {
+                        "sequence": {"type": "integer", "minimum": 1},
+                        "max_events": {"type": "integer", "minimum": 1},
+                        "timestamp": {"type": "number", "minimum": 0},
+                        "root": {"type": "string"},
+                        "subpath": {"type": "string"},
+                        "total_tokens": {"type": "integer", "minimum": 0},
+                        "total_files": {"type": "integer", "minimum": 0},
+                        "total_lines": {"type": "integer", "minimum": 0},
+                        "total_bytes": {"type": "integer", "minimum": 0},
+                        "top_directories": {
+                            "type": "array",
+                            "items": {"$ref": "#/components/schemas/DirectoryTokenStat"},
+                        },
+                    },
+                    "additionalProperties": False,
+                },
+                "DeltaRequest": {
+                    "type": "object",
+                    "properties": {
+                        "baseline_hashes": {
+                            "type": "object",
+                            "additionalProperties": {"type": "string"},
+                        },
+                        "manifest": {"type": ["object", "null"]},
+                        "subpath": {"type": "string", "default": "."},
+                        "budget": {"type": ["integer", "string", "null"]},
+                        "window": {"type": ["integer", "string", "null"]},
+                        "model": {"type": ["string", "null"]},
+                        "reserve_output": {"type": ["integer", "string", "null"]},
+                        "fill_target": {"type": ["number", "null"]},
+                        "include_impacted_dependents": {"type": "boolean", "default": True},
+                        "redact": {"type": "boolean", "default": True},
+                        "output_format": {
+                            "type": "string",
+                            "enum": ["markdown", "xml", "json"],
+                            "default": "markdown",
+                        },
+                        "include": {"type": "array", "items": {"type": "string"}},
+                        "exclude": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "additionalProperties": False,
+                },
+                "DeltaMetadata": {
+                    "type": "object",
+                    "required": [
+                        "added_count",
+                        "modified_count",
+                        "deleted_count",
+                        "impacted_dependent_count",
+                        "unchanged_count",
+                        "unchanged_saved_tokens",
+                        "delta_tokens",
+                        "baseline_tokens",
+                        "savings_ratio",
+                        "budget",
+                        "redactions",
+                    ],
+                    "properties": {
+                        "added_count": {"type": "integer", "minimum": 0},
+                        "modified_count": {"type": "integer", "minimum": 0},
+                        "deleted_count": {"type": "integer", "minimum": 0},
+                        "impacted_dependent_count": {"type": "integer", "minimum": 0},
+                        "unchanged_count": {"type": "integer", "minimum": 0},
+                        "unchanged_saved_tokens": {"type": "integer", "minimum": 0},
+                        "delta_tokens": {"type": "integer", "minimum": 0},
+                        "baseline_tokens": {"type": "integer", "minimum": 0},
+                        "savings_ratio": {"type": "number", "minimum": 0},
+                        "budget": {"type": ["integer", "null"]},
+                        "redactions": {"type": "integer", "minimum": 0},
+                    },
+                    "additionalProperties": False,
+                },
+                "DeltaEntryItem": {
+                    "type": "object",
+                    "required": [
+                        "path",
+                        "change_kind",
+                        "language",
+                        "presentation",
+                        "tokens",
+                        "redactions",
+                    ],
+                    "properties": {
+                        "path": {"type": "string"},
+                        "change_kind": {
+                            "type": "string",
+                            "enum": ["added", "modified", "deleted", "impacted_dependent"],
+                        },
+                        "language": {"type": "string"},
+                        "presentation": {
+                            "type": "string",
+                            "enum": ["full", "surgical_diff", "skeleton", "tombstone"],
+                        },
+                        "tokens": {"type": "integer", "minimum": 0},
+                        "redactions": {"type": "integer", "minimum": 0},
+                    },
+                    "additionalProperties": False,
+                },
+                "DeltaResponse": {
+                    "type": "object",
+                    "required": [
+                        "root",
+                        "subpath",
+                        "output_format",
+                        "metadata",
+                        "entries",
+                        "deleted_files",
+                        "unchanged_files",
+                        "current_hashes",
+                        "rendered",
+                    ],
+                    "properties": {
+                        "root": {"type": "string"},
+                        "subpath": {"type": "string"},
+                        "output_format": {"type": "string", "enum": ["markdown", "xml", "json"]},
+                        "metadata": {"$ref": "#/components/schemas/DeltaMetadata"},
+                        "entries": {
+                            "type": "array",
+                            "items": {"$ref": "#/components/schemas/DeltaEntryItem"},
+                        },
+                        "deleted_files": {"type": "array", "items": {"type": "string"}},
+                        "unchanged_files": {"type": "array", "items": {"type": "string"}},
+                        "current_hashes": {
+                            "type": "object",
+                            "additionalProperties": {"type": "string"},
+                        },
+                        "rendered": {"type": "string"},
+                    },
+                    "additionalProperties": False,
+                },
                 "JsonRpcRequest": {
                     "type": "object",
                     "required": ["jsonrpc", "method"],
@@ -2235,16 +2470,249 @@ def _select_query_focus_targets(
     return tuple(rel for _sc, rel in scored[:top_k])
 
 
+def _try_skeletonize_any(
+    clean_content: str,
+    *,
+    rel_path: str,
+    language: str,
+) -> tuple[bool, str, int]:
+    """Skeletonize source using core AST/brace skeletonizer or optional notebooks/special compactor."""
+    if supports_skeleton(language):
+        sk = skeletonize(clean_content, file_path=rel_path, language=language)
+        if sk.supported:
+            return True, sk.content, sk.skeleton_tokens
+
+    if _notebooks_mod is not None:
+        sup_fn = getattr(_notebooks_mod, "supports_special_skeleton", None)
+        skel_fn = getattr(_notebooks_mod, "skeletonize_special", None)
+        if callable(sup_fn) and callable(skel_fn):
+            try:
+                if sup_fn(rel_path) or sup_fn(language):
+                    sp = skel_fn(
+                        clean_content,
+                        file_path=rel_path,
+                        language=language,
+                        skeleton_code=True,
+                        redact=False,
+                    )
+                    if getattr(sp, "supported", False):
+                        return True, str(sp.content), int(sp.skeleton_tokens)
+            except Exception:
+                pass
+
+    return False, clean_content, estimate_file_tokens(rel_path, clean_content, language)
+
+
 def _compute_skeleton_total_tokens(files: Sequence[ScannedFile], profile: TokenProfile) -> int:
     tok_by_path = {f.rel_path: f.tokens for f in profile.per_file}
     skel_total = 0
     for sf in files:
-        if supports_skeleton(sf.language):
-            sk = skeletonize(sf.content, file_path=sf.rel_path, language=sf.language)
-            skel_total += min(tok_by_path.get(sf.rel_path, sk.skeleton_tokens), sk.skeleton_tokens)
+        supported, _skel_text, skel_tok = _try_skeletonize_any(
+            sf.content,
+            rel_path=sf.rel_path,
+            language=sf.language,
+        )
+        if supported:
+            skel_total += min(tok_by_path.get(sf.rel_path, skel_tok), skel_tok)
         else:
             skel_total += tok_by_path.get(sf.rel_path, 0)
     return skel_total
+
+
+def compute_strong_etag(payload: bytes) -> str:
+    """Compute a strong quoted SHA-256 ETag (`\"<64hex>\"`) for an HTTP payload."""
+    return f'"{hashlib.sha256(payload).hexdigest()}"'
+
+
+def if_none_match_matches(if_none_match_header: str | None, etag: str) -> bool:
+    """Return True if an `If-None-Match` header matches `etag` (supporting `*`, lists, and `W/`)."""
+    if not if_none_match_header:
+        return False
+    for raw_tag in if_none_match_header.split(","):
+        cand = raw_tag.strip()
+        if not cand:
+            continue
+        if cand == "*":
+            return True
+        if cand.startswith(("W/", "w/")):
+            cand = cand[2:].strip()
+        if cand == etag:
+            return True
+    return False
+
+
+def client_accepts_gzip(accept_encoding_header: str | None) -> bool:
+    """Parse `Accept-Encoding` quality weights and return True when `gzip` is allowed (`q > 0`)."""
+    if not accept_encoding_header:
+        return False
+    gzip_q: float | None = None
+    star_q: float | None = None
+
+    for item in accept_encoding_header.split(","):
+        token = item.strip()
+        if not token:
+            continue
+        parts = [p.strip() for p in token.split(";")]
+        coding = parts[0].lower()
+        q_val = 1.0
+        for param in parts[1:]:
+            if param.lower().startswith("q="):
+                try:
+                    parsed_q = float(param[2:].strip())
+                except ValueError:
+                    parsed_q = 0.0
+                if not math.isfinite(parsed_q) or parsed_q < 0.0 or parsed_q > 1.0:
+                    q_val = 0.0
+                else:
+                    q_val = parsed_q
+        if coding in ("gzip", "x-gzip"):
+            gzip_q = q_val
+        elif coding == "*":
+            star_q = q_val
+
+    if gzip_q is not None:
+        return gzip_q > 0.0
+    if star_q is not None:
+        return star_q > 0.0
+    return False
+
+
+@dataclass(slots=True)
+class _PreparedDeltaItem:
+    rel_path: str
+    change_kind: Literal["added", "modified", "deleted", "impacted_dependent"]
+    language: str
+    presentation: Literal["full", "surgical_diff", "skeleton", "tombstone"]
+    full_content: str
+    full_tokens: int
+    skel_content: str
+    skel_tokens: int
+    can_skel: bool
+    redactions: int
+
+
+def _clean_xml_str(text: str) -> str:
+    return _ILLEGAL_XML_CHARS_RE.sub("", text)
+
+
+def _render_delta_bundle_text(
+    root_name: str,
+    active_items: Sequence[_PreparedDeltaItem],
+    unchanged_files: Sequence[str],
+    *,
+    unchanged_saved_tokens: int,
+    savings_ratio: float,
+    budget: int | None,
+    output_format: BundleFormat,
+) -> str:
+    added_cnt = sum(1 for x in active_items if x.change_kind == "added")
+    mod_cnt = sum(1 for x in active_items if x.change_kind == "modified")
+    del_cnt = sum(1 for x in active_items if x.change_kind == "deleted")
+    dep_cnt = sum(1 for x in active_items if x.change_kind == "impacted_dependent")
+    red_cnt = sum(x.redactions for x in active_items)
+    pct_str = f"{savings_ratio * 100.0:.1f}%"
+
+    if output_format == "json":
+        obj = {
+            "repository": root_name,
+            "metadata": {
+                "added": added_cnt,
+                "modified": mod_cnt,
+                "deleted": del_cnt,
+                "impacted_dependents": dep_cnt,
+                "unchanged_skipped": len(unchanged_files),
+                "unchanged_saved_tokens": unchanged_saved_tokens,
+                "savings_ratio": savings_ratio,
+                "budget": budget,
+                "redactions": red_cnt,
+            },
+            "entries": [
+                {
+                    "path": it.rel_path,
+                    "change_kind": it.change_kind,
+                    "language": it.language,
+                    "presentation": it.presentation,
+                    "tokens": (
+                        it.skel_tokens if it.presentation == "skeleton" else it.full_tokens
+                    ),
+                    "content": (
+                        it.skel_content if it.presentation == "skeleton" else it.full_content
+                    ),
+                }
+                for it in active_items
+            ],
+            "unchanged_files": list(unchanged_files),
+        }
+        return json.dumps(obj, indent=2, ensure_ascii=False) + "\n"
+
+    if output_format == "xml":
+        budget_attr = f' budget="{budget}"' if budget is not None else ""
+        lines = [
+            '<?xml version="1.0" encoding="UTF-8"?>',
+            (
+                f"<delta_context"
+                f" name={xml_quoteattr(_clean_xml_str(root_name))}"
+                f' added="{added_cnt}"'
+                f' modified="{mod_cnt}"'
+                f' deleted="{del_cnt}"'
+                f' impacted_dependents="{dep_cnt}"'
+                f' unchanged_skipped="{len(unchanged_files)}"'
+                f' unchanged_saved_tokens="{unchanged_saved_tokens}"'
+                f' savings_ratio="{savings_ratio:.4f}"'
+                f"{budget_attr}"
+                f' redactions="{red_cnt}">'
+            ),
+            "  <entries>",
+        ]
+        for it in active_items:
+            body_txt = it.skel_content if it.presentation == "skeleton" else it.full_content
+            tok_val = it.skel_tokens if it.presentation == "skeleton" else it.full_tokens
+            lines.append(
+                f"    <entry path={xml_quoteattr(_clean_xml_str(it.rel_path))}"
+                f' change_kind="{it.change_kind}"'
+                f" language={xml_quoteattr(_clean_xml_str(it.language))}"
+                f' presentation="{it.presentation}"'
+                f' tokens="{tok_val}">'
+                f"{xml_escape(_clean_xml_str(body_txt))}</entry>"
+            )
+        lines.append("  </entries>")
+        lines.append("</delta_context>\n")
+        return "\n".join(lines)
+
+    budget_lbl = f" | Budget: {budget}" if budget is not None else ""
+    md_lines = [
+        f"# Context Turn Delta: {root_name}",
+        "",
+        (
+            f"- Added: {added_cnt} | Modified: {mod_cnt} | Deleted: {del_cnt}"
+            f" | Impacted dependents: {dep_cnt}"
+            f" | Unchanged skipped: {len(unchanged_files)}"
+            f" (~{unchanged_saved_tokens} tokens saved, {pct_str}){budget_lbl}"
+        ),
+    ]
+    deleted_items = [it for it in active_items if it.change_kind == "deleted"]
+    if deleted_items:
+        md_lines.append("")
+        md_lines.append("## Deleted Files")
+        for it in deleted_items:
+            md_lines.append(f"- `[DELETED]` `{it.rel_path}`")
+
+    for it in active_items:
+        if it.change_kind == "deleted":
+            continue
+        body_txt = (
+            it.skel_content if it.presentation == "skeleton" else it.full_content
+        ).rstrip("\n")
+        md_lines.append("")
+        md_lines.append(f"## {it.rel_path} [{it.change_kind} | {it.presentation}]")
+        fence = "````" if "```" in body_txt else "```"
+        md_lines.append(fence)
+        if body_txt:
+            md_lines.append(body_txt)
+        md_lines.append(fence)
+
+    md_lines.append("")
+    return "\n".join(md_lines)
 
 
 def _is_json_content_type(raw_ct: str | None) -> bool:
@@ -2282,9 +2750,11 @@ def _render_fallback_studio_html(root_name: str, version: str) -> str:
         '      <li><a href="/openapi.json"><code>GET /openapi.json</code></a> — OpenAPI 3.1.0 specification</li>\n'
         '      <li><a href="/api/v1/tree"><code>GET /api/v1/tree</code></a> — Workspace token treemap</li>\n'
         '      <li><a href="/api/v1/models"><code>GET /api/v1/models</code></a> — LLM context window fill gauges</li>\n'
-        '      <li><a href="/api/v1/graph"><code>GET /api/v1/graph</code></a> — PageRank dependency graph</li>\n'
+        "      <li><a href=\"/api/v1/graph\"><code>GET /api/v1/graph</code></a> — PageRank dependency graph</li>\n"
+        "      <li><a href=\"/api/v1/events\"><code>GET /api/v1/events</code></a> — Server-Sent Events snapshot stream</li>\n"
         "      <li><code>POST /api/v1/bundle</code> | <code>/api/v1/slice</code> | "
-        "<code>/api/v1/diff</code> | <code>/api/v1/trace</code> | <code>/api/v1/json/compact</code></li>\n"
+        "<code>/api/v1/diff</code> | <code>/api/v1/trace</code> | <code>/api/v1/delta</code> | "
+        "<code>/api/v1/json/compact</code></li>\n"
         "      <li><code>POST /mcp</code> — Streamable HTTP MCP JSON-RPC 2.0 endpoint</li>\n"
         "    </ul>\n"
         "  </div>\n"
@@ -2375,7 +2845,13 @@ class CtxpackRequestHandler(BaseHTTPRequestHandler):
         self._rate_decision = decision
         return decision
 
-    def _write_common_headers(self, *, is_api: bool, extra_headers: dict[str, str] | None = None) -> None:
+    def _write_common_headers(
+        self,
+        *,
+        is_api: bool,
+        vary_accept_encoding: bool = False,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
         srv: CtxpackHTTPServer = self.server  # type: ignore[assignment]
         decision = self._active_rate_decision()
 
@@ -2388,13 +2864,20 @@ class CtxpackRequestHandler(BaseHTTPRequestHandler):
         self.send_header("RateLimit-Remaining", str(decision.remaining))
         self.send_header("RateLimit-Reset", str(decision.reset_seconds))
 
+        vary_parts: list[str] = []
         if srv.cors_origins:
             req_origin = self.headers.get("Origin") if hasattr(self, "headers") and self.headers else None
             if "*" in srv.cors_origins:
                 self.send_header("Access-Control-Allow-Origin", "*")
             elif req_origin and req_origin in srv.cors_origins:
                 self.send_header("Access-Control-Allow-Origin", req_origin)
-                self.send_header("Vary", "Origin")
+                vary_parts.append("Origin")
+
+        if vary_accept_encoding:
+            vary_parts.append("Accept-Encoding")
+
+        if vary_parts:
+            self.send_header("Vary", ", ".join(vary_parts))
 
         if extra_headers:
             for hk, hv in extra_headers.items():
@@ -2408,17 +2891,53 @@ class CtxpackRequestHandler(BaseHTTPRequestHandler):
         content_type: str,
         is_api: bool = True,
         head_only: bool = False,
+        enable_etag: bool = False,
+        allow_gzip: bool = True,
         extra_headers: dict[str, str] | None = None,
     ) -> None:
         self.close_connection = True
+        req_method = getattr(self, "command", "")
+        has_req_headers = hasattr(self, "headers") and self.headers is not None
+
+        etag: str | None = None
+        if enable_etag and int(status) == int(HTTPStatus.OK):
+            etag = compute_strong_etag(body)
+            if req_method in ("GET", "HEAD") and has_req_headers:
+                if if_none_match_matches(self.headers.get("If-None-Match"), etag):
+                    self.send_response(HTTPStatus.NOT_MODIFIED)
+                    self.send_header("ETag", etag)
+                    self._write_common_headers(
+                        is_api=is_api,
+                        vary_accept_encoding=allow_gzip,
+                        extra_headers=extra_headers,
+                    )
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    return
+
+        wire_body = body
+        is_gzipped = False
+        if allow_gzip and len(body) >= _GZIP_MIN_BYTES and has_req_headers:
+            if client_accepts_gzip(self.headers.get("Accept-Encoding")):
+                wire_body = gzip.compress(body, compresslevel=6)
+                is_gzipped = True
+
         self.send_response(status)
         self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self._write_common_headers(is_api=is_api, extra_headers=extra_headers)
+        if etag is not None:
+            self.send_header("ETag", etag)
+        if is_gzipped:
+            self.send_header("Content-Encoding", "gzip")
+        self.send_header("Content-Length", str(len(wire_body)))
+        self._write_common_headers(
+            is_api=is_api,
+            vary_accept_encoding=allow_gzip,
+            extra_headers=extra_headers,
+        )
         self.send_header("Connection", "close")
         self.end_headers()
-        if not head_only and body:
-            self.wfile.write(body)
+        if not head_only and wire_body:
+            self.wfile.write(wire_body)
 
     def _send_json(
         self,
@@ -2426,15 +2945,23 @@ class CtxpackRequestHandler(BaseHTTPRequestHandler):
         payload: Any,
         *,
         head_only: bool = False,
+        enable_etag: bool | None = None,
         extra_headers: dict[str, str] | None = None,
     ) -> None:
         encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        use_etag = (
+            (int(status) == int(HTTPStatus.OK) and getattr(self, "command", "") in ("GET", "HEAD"))
+            if enable_etag is None
+            else enable_etag
+        )
         self._send_bytes(
             status,
             encoded,
             content_type="application/json; charset=utf-8",
             is_api=True,
             head_only=head_only,
+            enable_etag=use_etag,
+            allow_gzip=True,
             extra_headers=extra_headers,
         )
 
@@ -2709,7 +3236,9 @@ class CtxpackRequestHandler(BaseHTTPRequestHandler):
             extra = {
                 "Allow": "GET, HEAD, POST, OPTIONS",
                 "Access-Control-Allow-Methods": "GET, HEAD, POST, OPTIONS",
-                "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, Mcp-Session-Id",
+                "Access-Control-Allow-Headers": (
+                    "Authorization, Content-Type, Accept, Accept-Encoding, If-None-Match, Mcp-Session-Id"
+                ),
                 "Access-Control-Max-Age": "600",
             }
             self._send_bytes(
@@ -2718,6 +3247,7 @@ class CtxpackRequestHandler(BaseHTTPRequestHandler):
                 content_type="text/plain; charset=utf-8",
                 is_api=True,
                 head_only=True,
+                allow_gzip=False,
                 extra_headers=extra,
             )
         except _HttpApiError as exc:
@@ -2771,11 +3301,15 @@ class CtxpackRequestHandler(BaseHTTPRequestHandler):
                 if route == "/api/v1/audit-secrets":
                     self._handle_get_audit_secrets(query, head_only=head_only)
                     return
+                if route == "/api/v1/events":
+                    self._handle_get_events(query, head_only=head_only)
+                    return
                 if route in (
                     "/api/v1/bundle",
                     "/api/v1/slice",
                     "/api/v1/diff",
                     "/api/v1/trace",
+                    "/api/v1/delta",
                     "/api/v1/json/compact",
                     "/mcp",
                     "/api/v1/mcp",
@@ -2817,7 +3351,19 @@ class CtxpackRequestHandler(BaseHTTPRequestHandler):
         try:
             route, _query = self._run_preflight_guards(consume_rate_token=True)
 
-            if route in ("/health", "/openapi.json", "/", "/index.html", "/styles.css", "/app.js"):
+            if route in (
+                "/health",
+                "/openapi.json",
+                "/",
+                "/index.html",
+                "/styles.css",
+                "/app.js",
+                "/api/v1/tree",
+                "/api/v1/models",
+                "/api/v1/graph",
+                "/api/v1/audit-secrets",
+                "/api/v1/events",
+            ):
                 raise _HttpApiError(
                     HTTPStatus.METHOD_NOT_ALLOWED,
                     "method_not_allowed",
@@ -2833,6 +3379,7 @@ class CtxpackRequestHandler(BaseHTTPRequestHandler):
                 "/api/v1/slice": self._handle_post_slice,
                 "/api/v1/diff": self._handle_post_diff,
                 "/api/v1/trace": self._handle_post_trace,
+                "/api/v1/delta": self._handle_post_delta,
                 "/api/v1/json/compact": self._handle_post_json_compact,
                 "/mcp": self._handle_post_mcp,
                 "/api/v1/mcp": self._handle_post_mcp,
@@ -3094,6 +3641,92 @@ class CtxpackRequestHandler(BaseHTTPRequestHandler):
             ],
         }
         self._send_json(HTTPStatus.OK, payload, head_only=head_only)
+
+    def _handle_get_events(self, query: dict[str, list[str]], *, head_only: bool) -> None:
+        """Stream bounded Server-Sent Events (`text/event-stream`) workspace snapshots."""
+        srv: CtxpackHTTPServer = self.server  # type: ignore[assignment]
+        raw_max_events = query.get("max_events", ["1"])[0]
+        try:
+            parsed_max = int(raw_max_events)
+        except ValueError as exc:
+            raise _HttpApiError(
+                HTTPStatus.BAD_REQUEST,
+                "invalid_parameter",
+                f"Query parameter 'max_events' must be an integer, got {raw_max_events!r}.",
+            ) from exc
+        if parsed_max < 1:
+            raise _HttpApiError(
+                HTTPStatus.BAD_REQUEST,
+                "parameter_out_of_range",
+                "Query parameter 'max_events' must be >= 1.",
+            )
+        max_events = min(parsed_max, srv.limits.max_sse_events)
+
+        raw_interval = query.get("interval_ms", ["50"])[0]
+        try:
+            parsed_interval = int(raw_interval)
+        except ValueError as exc:
+            raise _HttpApiError(
+                HTTPStatus.BAD_REQUEST,
+                "invalid_parameter",
+                f"Query parameter 'interval_ms' must be an integer, got {raw_interval!r}.",
+            ) from exc
+        if parsed_interval < 0:
+            raise _HttpApiError(
+                HTTPStatus.BAD_REQUEST,
+                "parameter_out_of_range",
+                "Query parameter 'interval_ms' must be >= 0.",
+            )
+        interval_ms = min(parsed_interval, 2000)
+
+        raw_subpath = query.get("subpath", ["."])[0]
+        target_path, rel_subpath = _resolve_sandboxed_workspace_path(srv.root, raw_subpath)
+
+        self.close_connection = True
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self._write_common_headers(
+            is_api=False,
+            vary_accept_encoding=False,
+            extra_headers={"X-Accel-Buffering": "no"},
+        )
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+        if head_only:
+            return
+
+        for seq in range(1, max_events + 1):
+            scanned = _reanchor_scanned_files(srv.root, scan_repository(target_path))
+            profile = profile_files(scanned)
+            snapshot = {
+                "sequence": seq,
+                "max_events": max_events,
+                "timestamp": round(time.time(), 3),
+                "root": srv.root_name,
+                "subpath": rel_subpath,
+                "total_tokens": profile.total_tokens,
+                "total_files": profile.total_files,
+                "total_lines": profile.total_lines,
+                "total_bytes": profile.total_bytes,
+                "top_directories": [
+                    {
+                        "directory": d.name,
+                        "tokens": d.tokens,
+                        "files": d.file_count,
+                        "bytes": d.size_bytes,
+                        "share": round(d.share, 4),
+                    }
+                    for d in profile.per_directory[:10]
+                ],
+            }
+            encoded_data = json.dumps(snapshot, separators=(",", ":"), ensure_ascii=False)
+            frame = f"id: {seq}\nevent: workspace_snapshot\ndata: {encoded_data}\n\n"
+            self.wfile.write(frame.encode("utf-8"))
+            self.wfile.flush()
+
+            if seq < max_events and interval_ms > 0:
+                time.sleep(interval_ms / 1000.0)
 
     # ------------------------------------------------------------------
     # POST Route Handlers
@@ -3812,6 +4445,468 @@ class CtxpackRequestHandler(BaseHTTPRequestHandler):
         }
         self._send_json(HTTPStatus.OK, payload)
 
+    _DELTA_ALLOWED_KEYS: frozenset[str] = frozenset(
+        {
+            "baseline_hashes",
+            "manifest",
+            "subpath",
+            "budget",
+            "window",
+            "model",
+            "reserve_output",
+            "fill_target",
+            "include_impacted_dependents",
+            "redact",
+            "output_format",
+            "include",
+            "exclude",
+        }
+    )
+
+    def _handle_post_delta(self, raw_body: Any) -> None:
+        """Compute minimal multi-turn session delta against baseline SHA-256 hashes."""
+        srv: CtxpackHTTPServer = self.server  # type: ignore[assignment]
+        body = _expect_json_object(raw_body, allowed_keys=self._DELTA_ALLOWED_KEYS)
+
+        has_hashes = "baseline_hashes" in body and body["baseline_hashes"] is not None
+        has_manifest = "manifest" in body and body["manifest"] is not None
+        if not has_hashes and not has_manifest:
+            raise _HttpApiError(
+                HTTPStatus.BAD_REQUEST,
+                "missing_baseline",
+                "Provide 'baseline_hashes' (object mapping path -> sha256) or 'manifest'.",
+            )
+
+        norm_baseline_hashes: dict[str, str] = {}
+        norm_baseline_skel_hashes: dict[str, str] = {}
+
+        if has_manifest:
+            manifest_obj = body["manifest"]
+            if not isinstance(manifest_obj, dict) or not isinstance(
+                manifest_obj.get("files"), dict
+            ):
+                raise _HttpApiError(
+                    HTTPStatus.BAD_REQUEST,
+                    "invalid_manifest",
+                    "Field 'manifest' must be an object containing a 'files' dictionary.",
+                )
+            for raw_k, rec in manifest_obj["files"].items():
+                if not isinstance(raw_k, str) or not isinstance(rec, dict):
+                    raise _HttpApiError(
+                        HTTPStatus.BAD_REQUEST,
+                        "invalid_manifest",
+                        "Each entry in 'manifest.files' must map a file path to a record object.",
+                    )
+                if "\x00" in raw_k or raw_k.startswith(("/", "\\")) or _path_has_traversal_segment(raw_k):
+                    raise _HttpApiError(
+                        HTTPStatus.FORBIDDEN,
+                        "path_traversal_forbidden",
+                        f"Invalid baseline path '{raw_k}' in manifest.",
+                    )
+                clean_k = raw_k.strip().replace("\\", "/").lstrip("./")
+                sha_val = rec.get("sha256")
+                if not isinstance(sha_val, str) or not sha_val.strip():
+                    raise _HttpApiError(
+                        HTTPStatus.BAD_REQUEST,
+                        "invalid_manifest",
+                        f"Manifest record for '{raw_k}' is missing string 'sha256'.",
+                    )
+                norm_baseline_hashes[clean_k] = sha_val.strip().lower()
+                sk_sha = rec.get("skeleton_sha256")
+                if isinstance(sk_sha, str) and sk_sha.strip():
+                    norm_baseline_skel_hashes[clean_k] = sk_sha.strip().lower()
+
+        if has_hashes:
+            bh = body["baseline_hashes"]
+            if not isinstance(bh, dict):
+                raise _HttpApiError(
+                    HTTPStatus.BAD_REQUEST,
+                    "invalid_parameter",
+                    "Field 'baseline_hashes' must be a JSON object mapping path -> sha256 string.",
+                )
+            for raw_k, raw_sha in bh.items():
+                if not isinstance(raw_k, str) or not isinstance(raw_sha, str):
+                    raise _HttpApiError(
+                        HTTPStatus.BAD_REQUEST,
+                        "invalid_parameter",
+                        "All keys and values in 'baseline_hashes' must be strings.",
+                    )
+                if "\x00" in raw_k or raw_k.startswith(("/", "\\")) or _path_has_traversal_segment(raw_k):
+                    raise _HttpApiError(
+                        HTTPStatus.FORBIDDEN,
+                        "path_traversal_forbidden",
+                        f"Baseline path '{raw_k}' contains forbidden path traversal segments.",
+                    )
+                clean_k = raw_k.strip().replace("\\", "/")
+                while clean_k.startswith("./"):
+                    clean_k = clean_k[2:]
+                if clean_k:
+                    norm_baseline_hashes[clean_k] = raw_sha.strip().lower()
+
+        target_path, rel_subpath = _resolve_sandboxed_workspace_path(
+            srv.root,
+            body.get("subpath", "."),
+        )
+        budget = _resolve_api_budget(body, srv.limits)
+        include_dependents = _parse_strict_bool(
+            body.get("include_impacted_dependents"),
+            "include_impacted_dependents",
+            default=True,
+        )
+        redact = _parse_strict_bool(body.get("redact"), "redact", default=True)
+
+        raw_fmt = body.get("output_format", "markdown")
+        if raw_fmt is None:
+            raw_fmt = "markdown"
+        if not isinstance(raw_fmt, str) or raw_fmt not in _VALID_BUNDLE_FORMATS:
+            raise _HttpApiError(
+                HTTPStatus.BAD_REQUEST,
+                "invalid_parameter",
+                "Field 'output_format' must be 'markdown', 'xml', or 'json'.",
+            )
+        output_format: BundleFormat = raw_fmt  # type: ignore[assignment]
+
+        include = _parse_string_list(body.get("include"), "include")
+        exclude = _parse_string_list(body.get("exclude"), "exclude")
+        scanned = _reanchor_scanned_files(
+            srv.root,
+            scan_repository(target_path, ScanOptions(include_globs=include, exclude_globs=exclude)),
+        )
+
+        # Delegate to ctxpack.delta when a full SessionManifest was supplied and delta.py is loaded
+        if has_manifest and not has_hashes and _delta_mod is not None:
+            manifest_cls = getattr(_delta_mod, "SessionManifest", None)
+            record_cls = getattr(_delta_mod, "ManifestFileRecord", None)
+            compute_fn = getattr(_delta_mod, "compute_session_delta", None)
+            if callable(manifest_cls) and callable(record_cls) and callable(compute_fn):
+                try:
+                    raw_m = body["manifest"]
+                    recs = {}
+                    for k, v in raw_m["files"].items():
+                        ck = k.strip().replace("\\", "/").lstrip("./")
+                        recs[ck] = record_cls(
+                            rel_path=ck,
+                            sha256=str(v["sha256"]).lower(),
+                            skeleton_sha256=str(v.get("skeleton_sha256") or "").lower(),
+                            mode="skeleton" if v.get("mode") == "skeleton" else "full",
+                            tokens=max(0, int(v.get("tokens") or 0)),
+                            language=str(v.get("language") or "Text"),
+                        )
+                    sm = manifest_cls(
+                        version=str(raw_m.get("version") or "1.0"),
+                        root_name=str(raw_m.get("root_name") or srv.root_name),
+                        created_at=float(raw_m.get("created_at") or 0.0),
+                        total_baseline_tokens=max(
+                            0,
+                            int(
+                                raw_m.get("total_baseline_tokens")
+                                or sum(r.tokens for r in recs.values())
+                            ),
+                        ),
+                        files=recs,
+                    )
+                    dres = compute_fn(
+                        scanned,
+                        sm,
+                        root_name=srv.root_name,
+                        budget=budget,
+                        include_impacted_dependents=include_dependents,
+                        redact=redact,
+                        output_format=output_format,
+                    )
+                    cur_hashes = {
+                        p: rec.sha256 for p, rec in dres.updated_manifest.files.items()
+                    }
+                    del_paths = [
+                        e.rel_path for e in dres.entries if e.change_kind == "deleted"
+                    ]
+                    changed_set = {e.rel_path for e in dres.entries}
+                    unchanged_paths = sorted(
+                        p for p in cur_hashes if p not in changed_set
+                    )
+                    native_payload = {
+                        "root": srv.root_name,
+                        "subpath": rel_subpath,
+                        "output_format": dres.output_format,
+                        "metadata": {
+                            "added_count": sum(
+                                1 for e in dres.entries if e.change_kind == "added"
+                            ),
+                            "modified_count": sum(
+                                1 for e in dres.entries if e.change_kind == "modified"
+                            ),
+                            "deleted_count": len(del_paths),
+                            "impacted_dependent_count": sum(
+                                1
+                                for e in dres.entries
+                                if e.change_kind == "impacted_dependent"
+                            ),
+                            "unchanged_count": dres.unchanged_count,
+                            "unchanged_saved_tokens": dres.unchanged_saved_tokens,
+                            "delta_tokens": dres.delta_tokens,
+                            "baseline_tokens": dres.baseline_tokens,
+                            "savings_ratio": round(float(dres.savings_ratio), 4),
+                            "budget": dres.budget,
+                            "redactions": dres.redaction_count,
+                        },
+                        "entries": [
+                            {
+                                "path": e.rel_path,
+                                "change_kind": e.change_kind,
+                                "language": e.language,
+                                "presentation": e.presentation,
+                                "tokens": e.tokens,
+                                "redactions": e.redaction_count,
+                            }
+                            for e in dres.entries
+                        ],
+                        "deleted_files": del_paths,
+                        "unchanged_files": unchanged_paths,
+                        "current_hashes": cur_hashes,
+                        "rendered": dres.rendered,
+                    }
+                    self._send_json(HTTPStatus.OK, native_payload)
+                    return
+                except Exception:
+                    pass
+
+        current_hashes: dict[str, str] = {}
+        prepared_by_path: dict[str, tuple[ScannedFile, str, int, int, bool, str, int, str]] = {}
+        unchanged_files: list[str] = []
+        unchanged_saved_tokens = 0
+        full_current_tokens = 0
+
+        delta_items: list[_PreparedDeltaItem] = []
+        signature_changed_paths: set[str] = set()
+
+        for sf in scanned:
+            if redact:
+                red = redact_secrets(sf.content, file_path=sf.rel_path)
+                clean_text = red.text
+                red_cnt = red.total_count
+            else:
+                clean_text = sf.content
+                red_cnt = 0
+
+            sha = hashlib.sha256(clean_text.encode("utf-8")).hexdigest()
+            full_tok = estimate_file_tokens(sf.rel_path, clean_text, sf.language)
+            can_skel, skel_text, skel_tok = _try_skeletonize_any(
+                clean_text,
+                rel_path=sf.rel_path,
+                language=sf.language,
+            )
+            skel_sha = hashlib.sha256(skel_text.encode("utf-8")).hexdigest()
+
+            current_hashes[sf.rel_path] = sha
+            full_current_tokens += full_tok
+            prepared_by_path[sf.rel_path] = (
+                sf,
+                clean_text,
+                full_tok,
+                red_cnt,
+                can_skel,
+                skel_text,
+                skel_tok,
+                skel_sha,
+            )
+
+            base_sha = norm_baseline_hashes.get(sf.rel_path)
+            if base_sha is None:
+                delta_items.append(
+                    _PreparedDeltaItem(
+                        rel_path=sf.rel_path,
+                        change_kind="added",
+                        language=sf.language,
+                        presentation="full",
+                        full_content=clean_text,
+                        full_tokens=full_tok,
+                        skel_content=skel_text,
+                        skel_tokens=skel_tok,
+                        can_skel=can_skel and skel_tok < full_tok,
+                        redactions=red_cnt,
+                    )
+                )
+            elif base_sha != sha:
+                delta_items.append(
+                    _PreparedDeltaItem(
+                        rel_path=sf.rel_path,
+                        change_kind="modified",
+                        language=sf.language,
+                        presentation="full",
+                        full_content=clean_text,
+                        full_tokens=full_tok,
+                        skel_content=skel_text,
+                        skel_tokens=skel_tok,
+                        can_skel=can_skel and skel_tok < full_tok,
+                        redactions=red_cnt,
+                    )
+                )
+                prev_skel_sha = norm_baseline_skel_hashes.get(sf.rel_path)
+                if prev_skel_sha is None or prev_skel_sha != skel_sha:
+                    signature_changed_paths.add(sf.rel_path)
+            else:
+                unchanged_files.append(sf.rel_path)
+                unchanged_saved_tokens += full_tok
+
+        deleted_files: list[str] = []
+        for base_path in sorted(norm_baseline_hashes.keys()):
+            if base_path not in current_hashes:
+                deleted_files.append(base_path)
+                signature_changed_paths.add(base_path)
+                tombstone = f"[DELETED] {base_path}"
+                tomb_tok = estimate_tokens(tombstone, is_code=True)
+                delta_items.append(
+                    _PreparedDeltaItem(
+                        rel_path=base_path,
+                        change_kind="deleted",
+                        language="Text",
+                        presentation="tombstone",
+                        full_content=tombstone,
+                        full_tokens=tomb_tok,
+                        skel_content=tombstone,
+                        skel_tokens=tomb_tok,
+                        can_skel=False,
+                        redactions=0,
+                    )
+                )
+
+        if include_dependents and signature_changed_paths and unchanged_files:
+            graph = build_dependency_graph(scanned)
+            for u_path in unchanged_files:
+                node = graph.nodes.get(u_path)
+                if node is not None and any(
+                    dep in signature_changed_paths for dep in node.imports
+                ):
+                    (
+                        sf_u,
+                        clean_u,
+                        full_tok_u,
+                        red_u,
+                        can_skel_u,
+                        skel_u,
+                        skel_tok_u,
+                        _sk_sha_u,
+                    ) = prepared_by_path[u_path]
+                    pres_u: Literal["skeleton", "full"] = (
+                        "skeleton" if can_skel_u else "full"
+                    )
+                    delta_items.append(
+                        _PreparedDeltaItem(
+                            rel_path=u_path,
+                            change_kind="impacted_dependent",
+                            language=sf_u.language,
+                            presentation=pres_u,
+                            full_content=clean_u,
+                            full_tokens=full_tok_u,
+                            skel_content=skel_u,
+                            skel_tokens=skel_tok_u,
+                            can_skel=can_skel_u,
+                            redactions=red_u,
+                        )
+                    )
+
+        # Deterministic ordering: deleted -> modified -> added -> impacted_dependent
+        kind_rank = {
+            "deleted": 0,
+            "modified": 1,
+            "added": 2,
+            "impacted_dependent": 3,
+        }
+        delta_items.sort(key=lambda it: (kind_rank[it.change_kind], it.rel_path))
+
+        baseline_tokens = (
+            unchanged_saved_tokens
+            + sum(it.full_tokens for it in delta_items if it.change_kind == "modified")
+        )
+        denom = max(full_current_tokens, baseline_tokens)
+        savings_ratio = (
+            round(min(1.0, max(0.0, unchanged_saved_tokens / denom)), 4)
+            if denom > 0
+            else 0.0
+        )
+
+        active = list(delta_items)
+        rendered = _render_delta_bundle_text(
+            srv.root_name,
+            active,
+            unchanged_files,
+            unchanged_saved_tokens=unchanged_saved_tokens,
+            savings_ratio=savings_ratio,
+            budget=budget,
+            output_format=output_format,
+        )
+        delta_tokens = estimate_tokens(rendered, is_code=True)
+
+        # Budget convergence loop when explicit budget is provided
+        while budget is not None and delta_tokens > budget and active:
+            progressed = False
+            # 1. Drop impacted_dependent entries from tail
+            for idx in range(len(active) - 1, -1, -1):
+                if active[idx].change_kind == "impacted_dependent":
+                    active.pop(idx)
+                    progressed = True
+                    break
+            # 2. Degrade full added/modified entries to skeleton
+            if not progressed:
+                for idx in range(len(active) - 1, -1, -1):
+                    if active[idx].presentation == "full" and active[idx].can_skel:
+                        active[idx].presentation = "skeleton"
+                        progressed = True
+                        break
+            # 3. Drop lowest-priority remaining entry from tail
+            if not progressed:
+                active.pop()
+
+            rendered = _render_delta_bundle_text(
+                srv.root_name,
+                active,
+                unchanged_files,
+                unchanged_saved_tokens=unchanged_saved_tokens,
+                savings_ratio=savings_ratio,
+                budget=budget,
+                output_format=output_format,
+            )
+            delta_tokens = estimate_tokens(rendered, is_code=True)
+
+        payload = {
+            "root": srv.root_name,
+            "subpath": rel_subpath,
+            "output_format": output_format,
+            "metadata": {
+                "added_count": sum(1 for x in active if x.change_kind == "added"),
+                "modified_count": sum(1 for x in active if x.change_kind == "modified"),
+                "deleted_count": len(deleted_files),
+                "impacted_dependent_count": sum(
+                    1 for x in active if x.change_kind == "impacted_dependent"
+                ),
+                "unchanged_count": len(unchanged_files),
+                "unchanged_saved_tokens": unchanged_saved_tokens,
+                "delta_tokens": delta_tokens,
+                "baseline_tokens": baseline_tokens,
+                "savings_ratio": savings_ratio,
+                "budget": budget,
+                "redactions": sum(x.redactions for x in active),
+            },
+            "entries": [
+                {
+                    "path": it.rel_path,
+                    "change_kind": it.change_kind,
+                    "language": it.language,
+                    "presentation": it.presentation,
+                    "tokens": (
+                        it.skel_tokens if it.presentation == "skeleton" else it.full_tokens
+                    ),
+                    "redactions": it.redactions,
+                }
+                for it in active
+            ],
+            "deleted_files": deleted_files,
+            "unchanged_files": unchanged_files,
+            "current_hashes": current_hashes,
+            "rendered": rendered,
+        }
+        self._send_json(HTTPStatus.OK, payload)
+
     def _handle_post_mcp(self, raw_body: Any) -> None:
         """Streamable HTTP MCP (2025-03-26 & 2024-11-05) JSON-RPC 2.0 endpoint."""
         srv: CtxpackHTTPServer = self.server  # type: ignore[assignment]
@@ -3825,6 +4920,7 @@ class CtxpackRequestHandler(BaseHTTPRequestHandler):
                 b"",
                 content_type="application/json; charset=utf-8",
                 is_api=True,
+                allow_gzip=False,
             )
             return
 
@@ -3849,6 +4945,7 @@ class CtxpackRequestHandler(BaseHTTPRequestHandler):
                     content_type="text/html; charset=utf-8",
                     is_api=False,
                     head_only=head_only,
+                    enable_etag=True,
                 )
                 return
             raise _HttpApiError(
@@ -3910,6 +5007,7 @@ class CtxpackRequestHandler(BaseHTTPRequestHandler):
             content_type=content_type,
             is_api=False,
             head_only=head_only,
+            enable_etag=True,
         )
 
 
@@ -4016,8 +5114,11 @@ __all__ = [
     "RateLimitDecision",
     "TokenBucketRateLimiter",
     "build_openapi_spec",
+    "client_accepts_gzip",
     "compact_json_value_iterative",
+    "compute_strong_etag",
     "create_http_server",
+    "if_none_match_matches",
     "parse_bounded_json_body",
     "run_http_server",
     "scan_json_nesting_depth_iterative",
