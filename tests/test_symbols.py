@@ -195,7 +195,7 @@ class ApiController:
             hops=1,
             budget=8000,
             language="Python",
-            file_path="amaris_3.0.py",
+            file_path="monolith_app.py",
         )
         self.assertGreater(focus_res.original_tokens, 30_000)
         self.assertLessEqual(focus_res.rendered_tokens, 8000)
@@ -222,7 +222,7 @@ class ApiController:
             hops=1,
             budget=8000,
             language="Python",
-            file_path="amaris_3.0.py",
+            file_path="monolith_app.py",
         )
         self.assertLessEqual(query_res.rendered_tokens, 8000)
         self.assertTrue(
