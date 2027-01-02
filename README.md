@@ -259,7 +259,7 @@ print("Lean 4 skeleton:", lean_skel.strip())
 - Security architecture & coordinated vulnerability disclosure: [SECURITY.md](SECURITY.md)
 - Contributor workflow & zero-dependency contract: [CONTRIBUTING.md](CONTRIBUTING.md)
 
-Run the complete zero-dependency test suite (`624` unit, intra-file symbol slicer, security, HTTP/SSE/ETag/gzip, MCP, Lean 4/Jupyter, GitHub Action, and Studio tests):
+Run the complete zero-dependency test suite (`625` unit, intra-file symbol slicer, security, HTTP/SSE/ETag/gzip, MCP, Lean 4/Jupyter, GitHub Action, and Studio tests):
 
 ```bash
 PYTHONPATH=src python -W error -m unittest discover -s tests -v

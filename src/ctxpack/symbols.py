@@ -517,6 +517,10 @@ def _compact_multiline_text_to_tokens(text: str, max_tokens: int) -> str:
     while estimate_tokens(assembled, is_code=True) > max_tokens and tail_lines:
         tail_lines.pop(0)
         assembled = "\n".join(head_lines + [marker] + tail_lines) + "\n"
+    if estimate_tokens(assembled, is_code=True) > max_tokens:
+        first = lines[0] if lines else text
+        char_cap = max(8, max_tokens * 2)
+        return first[:char_cap].rstrip() + "\n"
     return assembled
 
 
@@ -979,7 +983,7 @@ _RUST_IMPL_RE = re.compile(
 )
 _TS_FUNC_RE = re.compile(r"\bfunction\s*\*?\s*(?P<name>[A-Za-z_$][A-Za-z0-9_$]*)\b")
 _TS_ARROW_RE = re.compile(
-    r"\b(?:const|let|var)\s+(?P<name>[A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=>"
+    r"\b(?:const|let|var)\s+(?P<name>[A-Za-z_$][A-Za-z0-9_$]*)\b[^=;{}()]{0,120}=(?!=)"
 )
 _CONTAINER_TYPE_RE = re.compile(
     r"\b(?P<kw>class|struct|interface|trait|enum|record)\s+(?P<name>[A-Za-z_$][A-Za-z0-9_$]*)"
@@ -1317,6 +1321,8 @@ def _classify_brace_block_header(
     flat = _normalize_header_one_line(header)
     if not flat:
         return ("other", "", None)
+    if len(flat) > 480:
+        flat = flat[:480]
 
     # Strip leading attributes / decorators (`@Decorator(...)`, `[HttpPost]`, `#[inline]`)
     cleaned = re.sub(r"^(?:@[A-Za-z0-9_$.]+(?:\([^)]*\))?\s+|#\[[^\]]*\]\s+|\[[^\]]+\]\s+)+", "", flat)
@@ -1364,9 +1370,10 @@ def _classify_brace_block_header(
         tf_m = _TS_FUNC_RE.search(cleaned)
         if tf_m:
             return ("method" if inside_class else "function", tf_m.group("name"), inside_class)
-        ar_m = _TS_ARROW_RE.search(cleaned)
-        if ar_m:
-            return ("method" if inside_class else "function", ar_m.group("name"), inside_class)
+        if "=>" in cleaned:
+            ar_m = _TS_ARROW_RE.search(cleaned)
+            if ar_m:
+                return ("method" if inside_class else "function", ar_m.group("name"), inside_class)
 
     # Generic method/function signature `modifiers ReturnType Name<T>(params)`
     if "=" in cleaned.split("(", 1)[0] and "=>" not in cleaned and "operator" not in cleaned:
@@ -1657,6 +1664,23 @@ def _parse_brace_symbols_and_layout(
 
     for d in top_decls:
         layout.append(_register_block(d, source, 0, "", None))
+
+    # JavaScript / TypeScript IIFE module wrapper `(function init(...) { ... })(globalThis);`
+    if not raw_nodes and language in ("JavaScript", "TypeScript"):
+        first_brace = source.find("{")
+        last_brace = source.rfind("}")
+        if 0 <= first_brace < last_brace and "function" in source[:first_brace]:
+            inner_iife = source[first_brace + 1 : last_brace]
+            iife_decls = _scan_brace_declarations(
+                inner_iife,
+                language,
+                line_starts,
+                base_offset=first_brace + 1,
+            )
+            if iife_decls:
+                layout.clear()
+                for d in iife_decls:
+                    layout.append(_register_block(d, inner_iife, first_brace + 1, "", None))
 
     prelim_by_qname = {n.qualified_name: n for n in raw_nodes}
     top_level_names = {n.name for n in raw_nodes if n.parent_class is None}
@@ -2447,9 +2471,12 @@ def slice_file_symbols(
             compact_header=budget is not None and budget < 220,
         )
         rend_tok = estimate_tokens(rend, is_code=True)
-        while budget is not None and rend_tok > budget and len(fallback_code) > 16:
-            fallback_code = _compact_multiline_text_to_tokens(
-                fallback_code, max(4, hyb_tok // 2)
+        cur_fb_cap = max(4, (budget - 32) if budget is not None else 4)
+        while budget is not None and rend_tok > budget:
+            fallback_code = (
+                _compact_multiline_text_to_tokens(clean_source, cur_fb_cap)
+                if cur_fb_cap > 0
+                else ""
             )
             hyb_tok = estimate_file_tokens(file_path, fallback_code, resolved_lang)
             rend = format_hybrid_file_result(
@@ -2467,6 +2494,9 @@ def slice_file_symbols(
                 compact_header=True,
             )
             rend_tok = estimate_tokens(rend, is_code=True)
+            if cur_fb_cap == 0:
+                break
+            cur_fb_cap = cur_fb_cap // 2 if cur_fb_cap > 4 else 0
 
         return HybridFileResult(
             file_path=file_path,

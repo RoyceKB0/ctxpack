@@ -775,6 +775,42 @@ def check_limit(n: int) -> bool:
         self.assertIn("HUGE_TABLE: dict[str, str] = ...", res.content)
         self.assertNotIn('"key_35"', res.content)
 
+    def test_javascript_iife_wrapper_unwraps_inner_functions_and_zero_symbol_tiny_budgets(self) -> None:
+        iife_js = '''"use strict";
+(function initModule(globalScope) {
+  function helperCalc(x) {
+    return x * 2;
+  }
+
+  function runPipeline(v) {
+    return helperCalc(v) + 1;
+  }
+
+  function unrelatedUi() {
+    return "ui";
+  }
+
+  globalScope.App = { runPipeline };
+})(typeof globalThis !== "undefined" ? globalThis : window);
+'''
+        res = slice_file_symbols(
+            iife_js,
+            targets=["runPipeline"],
+            hops=1,
+            language="JavaScript",
+            file_path="app.js",
+        )
+        self.assertEqual(res.focal_symbols, ("runPipeline",))
+        self.assertEqual(res.neighbor_symbols, ("helperCalc",))
+        self.assertIn("return x * 2;", res.content)
+        self.assertNotIn('return "ui";', res.content)
+
+        # Zero-symbol long first-line file must terminate cleanly at tiny budgets (32..96)
+        css_blob = "/* " + ("header-style-token " * 30) + "*/\n" + (".card { color: #fff; }\n" * 80)
+        for b in (96, 64, 40):
+            fb = slice_file_symbols(css_blob, language="CSS", file_path="styles.css", budget=b)
+            self.assertLessEqual(fb.rendered_tokens, b)
+
 
 if __name__ == "__main__":
     unittest.main()
