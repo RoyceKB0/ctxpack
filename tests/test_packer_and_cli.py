@@ -248,7 +248,7 @@ class PackerAndCliTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(ver.returncode, 0)
-        self.assertIn("ctxpack 1.2.0", ver.stdout)
+        self.assertIn("ctxpack 1.5.0", ver.stdout)
 
         cli_direct = subprocess.run(
             [sys.executable, "-W", "error", "-m", "ctxpack.cli", "--version"],
@@ -259,7 +259,7 @@ class PackerAndCliTests(unittest.TestCase):
         )
         self.assertEqual(cli_direct.returncode, 0)
         self.assertEqual(cli_direct.stderr, "")
-        self.assertIn("ctxpack 1.2.0", cli_direct.stdout)
+        self.assertIn("ctxpack 1.5.0", cli_direct.stdout)
 
         hlp = subprocess.run(
             [sys.executable, "-m", "ctxpack", "--help"],
@@ -284,6 +284,8 @@ class PackerAndCliTests(unittest.TestCase):
             "query",
             "fetch",
             "serve",
+            "delta",
+            "watch",
         ):
             self.assertIn(subcmd, hlp.stdout)
 
@@ -560,8 +562,8 @@ class PackerAndCliTests(unittest.TestCase):
         self.assertEqual(len(resp_lines), 2)
         init_resp = json.loads(resp_lines[0])
         tools_resp = json.loads(resp_lines[1])
-        self.assertEqual(init_resp["result"]["serverInfo"]["version"], "1.2.0")
-        self.assertEqual(len(tools_resp["result"]["tools"]), 8)
+        self.assertEqual(init_resp["result"]["serverInfo"]["version"], "1.5.0")
+        self.assertEqual(len(tools_resp["result"]["tools"]), 9)
 
     def test_auto_skeleton_compacts_bloated_json_sql_csv_and_yaml_in_repo(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -752,6 +754,155 @@ class PackerAndCliTests(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
                 thread.join(timeout=3.0)
+
+    def test_cli_multi_turn_save_manifest_and_delta_and_cache_and_watch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as out_tmp:
+            root = Path(tmp)
+            out_dir = Path(out_tmp)
+            (root / "src").mkdir()
+            (root / "src" / "core.py").write_text(
+                "def compute(x: int) -> int:\n    return x * 2\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "caller.py").write_text(
+                "from core import compute\n\ndef run() -> int:\n    return compute(5)\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "untouched.py").write_text(
+                _build_verbose_python_module("UntouchedService", 5),
+                encoding="utf-8",
+            )
+
+            manifest_file = root / ".ctxpack-manifest.json"
+            cache_file = root / ".ctxpack-cache.json"
+            bundle_out = out_dir / "turn1.md"
+
+            rc_t1 = main(
+                [
+                    "bundle",
+                    str(root),
+                    "--auto-skeleton",
+                    "--cache",
+                    str(cache_file),
+                    "--save-manifest",
+                    str(manifest_file),
+                    "-o",
+                    str(bundle_out),
+                ],
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+            )
+            self.assertEqual(rc_t1, 0)
+            self.assertTrue(manifest_file.is_file())
+            self.assertTrue(cache_file.is_file())
+
+            # Turn 2: Signature-changing edit on core.py pulls in caller.py skeleton while skipping untouched.py
+            (root / "src" / "core.py").write_text(
+                "def compute(x: int, factor: int = 3) -> int:\n    return x * factor\n",
+                encoding="utf-8",
+            )
+            out_delta = io.StringIO()
+            rc_delta = main(
+                [
+                    "delta",
+                    "--manifest",
+                    str(manifest_file),
+                    str(root),
+                    "--update-manifest",
+                ],
+                stdout=out_delta,
+                stderr=io.StringIO(),
+            )
+            self.assertEqual(rc_delta, 0)
+            delta_md = out_delta.getvalue()
+            self.assertIn("src/core.py", delta_md)
+            self.assertIn("src/caller.py", delta_md)
+            self.assertNotIn("class UntouchedService", delta_md)
+            self.assertNotIn(".ctxpack-manifest.json", delta_md)
+            self.assertNotIn(".ctxpack-cache.json", delta_md)
+
+            # Watch --once writes output bundle atomically and emits change telemetry
+            watch_bundle = out_dir / "watched.md"
+            out_watch = io.StringIO()
+            rc_watch = main(
+                [
+                    "watch",
+                    str(root),
+                    "--once",
+                    "--auto-skeleton",
+                    "--cache",
+                    str(cache_file),
+                    "-o",
+                    str(watch_bundle),
+                ],
+                stdout=out_watch,
+                stderr=io.StringIO(),
+            )
+            self.assertEqual(rc_watch, 0)
+            self.assertTrue(watch_bundle.is_file())
+            self.assertIn("[watch]", out_watch.getvalue())
+
+            out_watch_json = io.StringIO()
+            self.assertEqual(
+                main(["watch", str(root), "--once", "--json"], stdout=out_watch_json),
+                0,
+            )
+            ev = json.loads(out_watch_json.getvalue().strip())
+            self.assertGreater(ev["files_included"], 0)
+
+    def test_auto_skeleton_compacts_jupyter_ipynb_and_lean4_proof_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            notebook = {
+                "nbformat": 4,
+                "nbformat_minor": 5,
+                "metadata": {"kernelspec": {"language": "python"}},
+                "cells": [
+                    {"cell_type": "markdown", "metadata": {}, "source": ["# Experiment\n"]},
+                    {
+                        "cell_type": "code",
+                        "metadata": {},
+                        "execution_count": 1,
+                        "source": [
+                            "def train_model(steps: int = 100) -> float:\n",
+                            "    loss = 1.0\n",
+                            "    for s in range(steps):\n",
+                            "        loss *= 0.99\n",
+                            "    return loss\n",
+                        ],
+                        "outputs": [
+                            {
+                                "output_type": "display_data",
+                                "data": {"image/png": "iVBORw0KGgoAAAANSUhEUgAA" * 600},
+                                "metadata": {},
+                            }
+                        ],
+                    },
+                ],
+            }
+            (root / "analysis.ipynb").write_text(json.dumps(notebook), encoding="utf-8")
+
+            lean_src = (
+                "import Mathlib.Data.Nat.Basic\n\n"
+                "/-- Commutativity corollary for weighted step offsets. -/\n"
+                "theorem step_offset_comm (a b c : Nat) : a + b + c = b + a + c := by\n"
+                "  have h1 : a + b = b + a := Nat.add_comm a b\n"
+                "  rw [h1]\n"
+                "  simp [Nat.add_assoc]\n"
+                "  omega\n"
+            )
+            (root / "Proofs.lean").write_text(lean_src, encoding="utf-8")
+
+            res = pack_repository(root, PackOptions(skeleton=True))
+            by_path = {e.rel_path: e for e in res.entries}
+            self.assertEqual(by_path["analysis.ipynb"].mode, "skeleton")
+            self.assertNotIn("iVBORw0KGgoAAAANSUhEUgAA", by_path["analysis.ipynb"].content)
+            self.assertIn("# %% [code]", by_path["analysis.ipynb"].content)
+
+            self.assertEqual(by_path["Proofs.lean"].mode, "skeleton")
+            self.assertIn("theorem step_offset_comm (a b c : Nat)", by_path["Proofs.lean"].content)
+            self.assertIn(":= by sorry", by_path["Proofs.lean"].content)
+            self.assertNotIn("Nat.add_comm", by_path["Proofs.lean"].content)
 
 
 if __name__ == "__main__":

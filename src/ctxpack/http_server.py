@@ -4826,6 +4826,30 @@ class CtxpackRequestHandler(BaseHTTPRequestHandler):
         )
 
         active = list(delta_items)
+
+        def _active_item_tokens(it: _PreparedDeltaItem) -> int:
+            return it.skel_tokens if it.presentation == "skeleton" else it.full_tokens
+
+        def _degrade_active_once() -> bool:
+            for idx in range(len(active) - 1, -1, -1):
+                if active[idx].change_kind == "impacted_dependent":
+                    active.pop(idx)
+                    return True
+            for idx in range(len(active) - 1, -1, -1):
+                if active[idx].presentation == "full" and active[idx].can_skel:
+                    active[idx].presentation = "skeleton"
+                    return True
+            if active:
+                active.pop()
+                return True
+            return False
+
+        if budget is not None:
+            fast_ceiling = int(budget * 1.05) + 64
+            while sum(_active_item_tokens(it) for it in active) > fast_ceiling and active:
+                if not _degrade_active_once():
+                    break
+
         rendered = _render_delta_bundle_text(
             srv.root_name,
             active,
@@ -4837,26 +4861,10 @@ class CtxpackRequestHandler(BaseHTTPRequestHandler):
         )
         delta_tokens = estimate_tokens(rendered, is_code=True)
 
-        # Budget convergence loop when explicit budget is provided
+        # Exact budget convergence loop when explicit budget is provided
         while budget is not None and delta_tokens > budget and active:
-            progressed = False
-            # 1. Drop impacted_dependent entries from tail
-            for idx in range(len(active) - 1, -1, -1):
-                if active[idx].change_kind == "impacted_dependent":
-                    active.pop(idx)
-                    progressed = True
-                    break
-            # 2. Degrade full added/modified entries to skeleton
-            if not progressed:
-                for idx in range(len(active) - 1, -1, -1):
-                    if active[idx].presentation == "full" and active[idx].can_skel:
-                        active[idx].presentation = "skeleton"
-                        progressed = True
-                        break
-            # 3. Drop lowest-priority remaining entry from tail
-            if not progressed:
-                active.pop()
-
+            if not _degrade_active_once():
+                break
             rendered = _render_delta_bundle_text(
                 srv.root_name,
                 active,

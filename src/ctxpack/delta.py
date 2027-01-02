@@ -1423,6 +1423,20 @@ def compute_session_delta(
 
         return False
 
+    def _approx_active_tokens() -> int:
+        total = 0
+        for idx, cand in enumerate(candidates):
+            t_pos = tier_idx[idx]
+            if t_pos >= 0:
+                total += _materialize_delta_entry(cand, tier_lists[idx][t_pos]).tokens
+        return total
+
+    if budget is not None:
+        fast_ceiling = int(budget * 1.05) + 64
+        while _approx_active_tokens() > fast_ceiling:
+            if not _degrade_once():
+                break
+
     entries, omitted, rendered, delta_tokens, savings_ratio, red_total = _build_current()
 
     while budget is not None and delta_tokens > budget:
@@ -1580,7 +1594,12 @@ def pack_delta_repository(
     """Load baseline manifest, scan workspace, compute turn delta, and optionally update manifest."""
     baseline = load_manifest(manifest_path)
     target = Path(root).resolve()
-    files = scan_repository(target, scan_options)
+    resolved_manifest = Path(manifest_path).resolve()
+    files = [
+        sf
+        for sf in scan_repository(target, scan_options)
+        if sf.path.resolve() != resolved_manifest
+    ]
     root_name = target.name or baseline.root_name or str(target)
 
     result = compute_session_delta(

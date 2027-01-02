@@ -36,21 +36,43 @@ jobs:
       - name: Run full unit & integration test suite
         run: PYTHONPATH=src python -W error -m unittest discover -s tests -v
 
-      - name: Run 14-command CLI, JSON-limits, SSRF & MCP v1.2.0 smoke tests
+      - name: Run 16-command CLI, Delta, Watcher, JSON-limits, SSRF & MCP v1.5.0 smoke tests
         run: |
           ctxpack --version
           ctxpack tree . --top 10
           ctxpack tree . --json > /tmp/ctxpack-tree.json
           ctxpack models . --ascii
           ctxpack graph . --format mermaid -o /tmp/ctxpack-graph.mmd
-          ctxpack bundle . --window 64k --auto-skeleton --smart-rank --kv-cache --repo-map -o /tmp/ctxpack-bundle.md
+          ctxpack bundle . --window 64k --auto-skeleton --smart-rank --kv-cache --repo-map --cache /tmp/ctxpack-cache.json --save-manifest /tmp/ctxpack-manifest.json -o /tmp/ctxpack-bundle.md
+          ctxpack delta --manifest /tmp/ctxpack-manifest.json . --window 64k -o /tmp/ctxpack-delta.md
+          ctxpack watch . --once --window 64k --auto-skeleton --cache /tmp/ctxpack-cache.json -o /tmp/ctxpack-watched.md
           ctxpack bundle . --budget 12k --auto-skeleton --envelope anthropic -o /tmp/ctxpack-anthropic.json
-          ctxpack query "json depth limit in http server" . --budget 16k --kv-cache -o /tmp/ctxpack-query.md
+          ctxpack query "etag gzip and session delta" . --budget 16k --kv-cache -o /tmp/ctxpack-query.md
           ctxpack slice src/ctxpack/packer.py --hops 1 --window 32k --auto-skeleton -o /tmp/ctxpack-slice.md
           ctxpack split . --budget 32k --out-dir /tmp/ctxpack-chunks
           printf '{"items":[1,2,3,4,5,6,7,8,9,10],"vec":[0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1.0,1.1,1.2,1.3,1.4,1.5,1.6,1.7,1.8,1.9,2.0,2.1,2.2,2.3,2.4]}\n' | ctxpack json --stdin --max-items 3 -o /tmp/ctxpack-compact.json
           python -c 'import subprocess, sys; bomb = "[" * 5000 + "1" + "]" * 5000; r = subprocess.run(["ctxpack", "json", "--stdin"], input=bomb, text=True, capture_output=True); sys.exit(0 if r.returncode == 2 else 1)'
           python -c 'import subprocess, sys; r = subprocess.run(["ctxpack", "fetch", "http://169.254.169.254/latest/meta-data"], text=True, capture_output=True); sys.exit(0 if r.returncode == 2 else 1)'
           printf 'Traceback (most recent call last):\n  File "src/ctxpack/packer.py", line 120, in pack_files\n    raise ValueError("demo")\nValueError: demo\n' | ctxpack trace --stdin --budget 8k -o /tmp/ctxpack-trace.md
-          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci","version":"1.2.0"}}}\n' | ctxpack mcp --root . > /tmp/ctxpack-mcp.json
+          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci","version":"1.5.0"}}}\n' | ctxpack mcp --root . > /tmp/ctxpack-mcp.json
           ctxpack audit-secrets .
+
+      - name: Dogfood reusable composite GitHub Action (uses ./)
+        id: self_action
+        uses: ./
+        with:
+          mode: "tree"
+          path: "."
+          window: "128k"
+          audit-secrets: "true"
+          write-summary: "true"
+
+      - name: Verify composite GitHub Action outputs
+        env:
+          ACT_TOKENS: ${{ steps.self_action.outputs.total-tokens }}
+          ACT_FILES: ${{ steps.self_action.outputs.total-files }}
+          ACT_SECRETS: ${{ steps.self_action.outputs.secrets-found }}
+        run: |
+          test "$ACT_TOKENS" -gt 0
+          test "$ACT_FILES" -gt 0
+          test "$ACT_SECRETS" -eq 0

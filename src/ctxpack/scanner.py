@@ -43,6 +43,7 @@ DEFAULT_LOCKFILES: frozenset[str] = frozenset(
         "bun.lock",
         "packages.lock.json",
         ".ctxpack-cache.json",
+        ".ctxpack-manifest.json",
     }
 )
 

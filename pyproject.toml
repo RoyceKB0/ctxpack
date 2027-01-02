@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ctxpack"
-version = "1.2.0"
-description = "Zero-dependency context window & MCP/HTTP engineering suite: AST & JSON/SQL/CSV skeletonizer, PageRank slicer, BM25 query filler, hardened REST/OpenAPI 3.1 & Streamable HTTP MCP server, SSRF-safe fetcher, and treemap studio"
+version = "1.5.0"
+description = "Zero-dependency context window & MCP/HTTP suite: AST, JSON/SQL/CSV, Jupyter .ipynb & Lean 4 skeletonizer, multi-turn delta packer, SHA-256 cache/watcher, BM25 query filler, OpenAPI 3.1 + HTTP/stdio MCP server, and treemap studio"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -18,11 +18,14 @@ keywords = [
     "mcp",
     "model-context-protocol",
     "openapi",
+    "lean4",
+    "jupyter",
     "json-compaction",
     "bm25",
     "ast",
     "pagerank",
     "secret-scanning",
+    "github-actions",
     "cli",
 ]
 classifiers = [
@@ -30,6 +33,7 @@ classifiers = [
     "Environment :: Console",
     "Environment :: Web Environment",
     "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
@@ -50,6 +54,7 @@ Homepage = "https://github.com/RoyceKB0/ctxpack"
 Documentation = "https://roycekb0.github.io/ctxpack/"
 Repository = "https://github.com/RoyceKB0/ctxpack"
 Issues = "https://github.com/RoyceKB0/ctxpack/issues"
+Security = "https://github.com/RoyceKB0/ctxpack/blob/main/SECURITY.md"
 
 [project.scripts]
 ctxpack = "ctxpack.cli:main"

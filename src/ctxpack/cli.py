@@ -1,4 +1,4 @@
-"""Command-line interface for ctxpack v1.2.0 (14-command context window & HTTP/MCP suite)."""
+"""Command-line interface for ctxpack v1.5.0 (16-command context window & HTTP/MCP suite)."""
 
 from __future__ import annotations
 
@@ -10,8 +10,14 @@ from pathlib import Path
 from typing import Any, Literal, Sequence, TextIO
 
 from ctxpack import __version__
+from ctxpack.cache import PackCache, resolve_cache_path
 from ctxpack.chunker import split_repository
 from ctxpack.config import CtxpackConfig, load_config
+from ctxpack.delta import (
+    build_manifest_from_files,
+    pack_delta_repository,
+    save_manifest,
+)
 from ctxpack.envelopes import EnvelopeProvider, render_http_envelope
 from ctxpack.git_ctx import build_diff_bundle, compute_git_hotspots
 from ctxpack.graph import (
@@ -52,6 +58,7 @@ from ctxpack.scanner import ScanOptions, ScannedFile, scan_repository
 from ctxpack.skeleton import skeletonize, supports_skeleton
 from ctxpack.tokenizer import GroupTokenStat, TokenProfile, profile_files
 from ctxpack.trace import pack_trace_from_repo
+from ctxpack.watcher import ContextWatcher, WorkspaceChangeEvent, format_watch_event_line
 
 
 def _supports_unicode_bars(stream: TextIO) -> bool:
@@ -280,14 +287,14 @@ def _add_envelope_args(parser: argparse.ArgumentParser) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Construct the top-level ctxpack v1.2.0 CLI ArgumentParser (14 subcommands)."""
+    """Construct the top-level ctxpack v1.5.0 CLI ArgumentParser (16 subcommands)."""
     parser = argparse.ArgumentParser(
         prog="ctxpack",
         description=(
-            "Zero-dependency context window, JSON-limits, and MCP/HTTP engineering suite: "
-            "AST & JSON/SQL/CSV skeletonizer, PageRank blast-radius slicer, BM25 query filler, "
-            "surgical git diff & stack-trace packers, SSRF-hardened HTTP fetcher, "
-            "OpenAPI 3.1 REST + Streamable HTTP/stdio MCP server, and treemap studio."
+            "Zero-dependency context window, multi-turn delta, JSON-limits, and MCP/HTTP suite: "
+            "AST, JSON/SQL/CSV, Jupyter .ipynb & Lean 4 skeletonizer, SHA-256 cache & watcher, "
+            "PageRank blast-radius slicer, BM25 query filler, SSRF-hardened HTTP fetcher, "
+            "OpenAPI 3.1 REST + ETag/gzip/SSE + HTTP/stdio MCP server, and treemap studio."
         ),
     )
     parser.add_argument(
@@ -432,6 +439,20 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=None,
         help="Permit loopback/private-network targets when using --include-url",
+    )
+    bundle_parser.add_argument(
+        "--cache",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="CACHE_FILE",
+        help="Enable SHA-256 incremental pack cache (defaults to <root>/.ctxpack-cache.json)",
+    )
+    bundle_parser.add_argument(
+        "--save-manifest",
+        default=None,
+        metavar="MANIFEST_FILE",
+        help="Save SHA-256 multi-turn baseline manifest (e.g. .ctxpack-manifest.json) for `ctxpack delta`",
     )
     _add_envelope_args(bundle_parser)
     bundle_parser.add_argument(
@@ -1020,6 +1041,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable automatic secret redaction",
     )
     query_parser.add_argument(
+        "--cache",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="CACHE_FILE",
+        help="Enable SHA-256 incremental analysis cache",
+    )
+    query_parser.add_argument(
+        "--save-manifest",
+        default=None,
+        metavar="MANIFEST_FILE",
+        help="Save SHA-256 multi-turn baseline manifest for `ctxpack delta`",
+    )
+    query_parser.add_argument(
         "-o",
         "--output",
         default=None,
@@ -1192,6 +1227,143 @@ def build_parser() -> argparse.ArgumentParser:
         "--quiet",
         action="store_true",
         help="Suppress HTTP access log lines on stderr",
+    )
+
+    # 15. ctxpack delta
+    delta_parser = subparsers.add_parser(
+        "delta",
+        help="Pack only changed, added, deleted ([DELETED]), and 1-hop signature-impacted files vs a session manifest",
+    )
+    delta_parser.add_argument(
+        "--manifest",
+        "-m",
+        required=True,
+        metavar="MANIFEST_FILE",
+        help="Path to baseline session manifest JSON created by `ctxpack bundle --save-manifest`",
+    )
+    _add_common_scan_args(delta_parser)
+    _add_window_budget_args(delta_parser)
+    delta_parser.add_argument(
+        "--update-manifest",
+        action="store_true",
+        help="Update MANIFEST_FILE in place with current workspace SHA-256 hashes after packing",
+    )
+    delta_parser.add_argument(
+        "--no-dependents",
+        action="store_true",
+        help="Do not attach 1-hop dependent skeletons when public module signatures change",
+    )
+    delta_parser.add_argument(
+        "--format",
+        choices=("markdown", "xml", "json"),
+        default=None,
+        dest="output_format",
+        help="Output delta bundle format (default: markdown)",
+    )
+    delta_parser.add_argument(
+        "--no-redact",
+        action="store_true",
+        default=None,
+        help="Disable automatic secret redaction",
+    )
+    delta_parser.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        metavar="FILE",
+        help="Write turn-delta bundle to FILE instead of stdout",
+    )
+
+    # 16. ctxpack watch
+    watch_parser = subparsers.add_parser(
+        "watch",
+        help="Watch workspace for file changes and atomically auto-refresh a cached context bundle",
+    )
+    _add_common_scan_args(watch_parser)
+    _add_window_budget_args(watch_parser)
+    watch_skel_group = watch_parser.add_mutually_exclusive_group()
+    watch_skel_group.add_argument(
+        "--skeleton",
+        action="store_true",
+        default=None,
+        help="Skeletonize all supported code, data, Jupyter, and Lean 4 files",
+    )
+    watch_skel_group.add_argument(
+        "--auto-skeleton",
+        action="store_true",
+        default=None,
+        help="Keep high-priority files in full and degrade remaining files to skeletons",
+    )
+    watch_parser.add_argument(
+        "--smart-rank",
+        action="store_true",
+        default=None,
+        help="Enable PageRank import centrality and git churn priority boosting",
+    )
+    watch_parser.add_argument(
+        "--kv-cache",
+        action="store_true",
+        default=None,
+        help="Order packed entries into 3-tier KV-cache prefix structure",
+    )
+    watch_parser.add_argument(
+        "--repo-map",
+        action="store_true",
+        default=None,
+        help="Include PageRank architectural Repository Map header",
+    )
+    watch_parser.add_argument(
+        "--interval",
+        type=float,
+        default=1.0,
+        metavar="SEC",
+        help="Polling interval in seconds (default: 1.0)",
+    )
+    watch_parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Execute a single incremental cached watch cycle and exit immediately",
+    )
+    watch_parser.add_argument(
+        "--max-cycles",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Stop automatically after N poll cycles",
+    )
+    watch_parser.add_argument(
+        "--cache",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="CACHE_FILE",
+        help="Persist incremental SHA-256 analysis cache to CACHE_FILE (defaults to <root>/.ctxpack-cache.json)",
+    )
+    watch_parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit newline-delimited JSON change telemetry events",
+    )
+    watch_parser.add_argument(
+        "--format",
+        choices=("markdown", "xml", "json"),
+        default=None,
+        dest="output_format",
+        help="Output bundle format written to -o FILE (default: markdown)",
+    )
+    watch_parser.add_argument(
+        "--no-redact",
+        action="store_true",
+        default=None,
+        help="Disable automatic secret redaction",
+    )
+    watch_parser.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        metavar="FILE",
+        help="Output context bundle file updated atomically on workspace changes",
     )
 
     return parser
@@ -1495,6 +1667,11 @@ def _cmd_bundle(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int
     j_limits = _resolve_bundle_json_limits(args, cfg)
     scan_opts = _resolve_scan_options(args, cfg)
 
+    pack_cache: PackCache | None = None
+    if args.cache is not None:
+        c_path = resolve_cache_path(target, args.cache if args.cache else None)
+        pack_cache = PackCache(c_path)
+
     pack_opts = PackOptions(
         budget=budget,
         skeleton=skel,
@@ -1510,14 +1687,16 @@ def _cmd_bundle(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int
         focus_direction=args.direction,
         restrict_to_focus=False,
         json_limits=j_limits,
+        cache=pack_cache,
     )
 
     extra_urls = tuple(args.include_url or ())
-    if extra_urls:
-        files = scan_repository(target, scan_opts)
-        fetch_limits = _resolve_fetch_limits(args, cfg)
-        headers = parse_header_specs(args.header) if args.header else None
+    scanned_files: list[ScannedFile] | None = None
+    if extra_urls or args.save_manifest:
+        scanned_files = scan_repository(target, scan_opts)
         for u in extra_urls:
+            fetch_limits = _resolve_fetch_limits(args, cfg)
+            headers = parse_header_specs(args.header) if args.header else None
             fetched = fetch_url_context(
                 u,
                 limits=fetch_limits,
@@ -1525,15 +1704,26 @@ def _cmd_bundle(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int
                 compact_json=True,
                 redact=redact,
             )
-            files.append(fetched.to_scanned_file())
+            scanned_files.append(fetched.to_scanned_file())
         if smart_rank and target.is_dir():
             hotspots = compute_git_hotspots(target)
             if hotspots:
                 pack_opts = replace(pack_opts, git_hotspots=hotspots)
         root_name = target.name or str(target)
-        result = pack_files(files, root_name=root_name, options=pack_opts)
+        result = pack_files(scanned_files, root_name=root_name, options=pack_opts)
+        if pack_cache is not None and pack_cache.cache_path is not None:
+            pack_cache.save()
     else:
         result = pack_repository(target, pack_opts)
+
+    if args.save_manifest and scanned_files is not None:
+        manifest = build_manifest_from_files(
+            scanned_files,
+            pack_result=result,
+            redact=redact,
+            root_name=result.root_name,
+        )
+        save_manifest(manifest, args.save_manifest)
 
     final_output = _maybe_wrap_envelope(result, args)
     summary = (
@@ -2130,6 +2320,20 @@ def _cmd_query(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
         redact=redact,
         output_format=fmt,
     )
+    if args.cache is not None:
+        c_path = resolve_cache_path(target, args.cache if args.cache else None)
+        q_cache = PackCache(c_path)
+        for sf in files:
+            q_cache.get_or_compute(sf, redact=redact, compute_skeleton=auto_skel)
+        q_cache.save()
+    if args.save_manifest:
+        manifest = build_manifest_from_files(
+            files,
+            pack_result=result,
+            redact=redact,
+            root_name=result.root_name,
+        )
+        save_manifest(manifest, args.save_manifest)
     final_output = _maybe_wrap_envelope(result, args)
     summary = (
         f"query '{args.query}': {len(result.entries)} files "
@@ -2239,6 +2443,109 @@ def _cmd_serve(args: argparse.Namespace, stderr: TextIO) -> int:
     )
 
 
+def _cmd_delta(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
+    target = Path(args.path).resolve()
+    if not target.exists():
+        raise FileNotFoundError(f"Path does not exist: {args.path}")
+    manifest_p = Path(args.manifest)
+    if not manifest_p.is_file():
+        raise FileNotFoundError(f"Manifest file does not exist: {args.manifest}")
+
+    cfg = _resolve_cfg(target, args)
+    budget = _resolve_effective_budget(args, cfg)
+    fmt = _resolve_output_format(args, cfg)
+    redact = _resolve_redact(args, cfg)
+
+    result = pack_delta_repository(
+        manifest_p,
+        target,
+        budget=budget,
+        include_impacted_dependents=not bool(args.no_dependents),
+        redact=redact,
+        output_format=fmt,
+        update_manifest=bool(args.update_manifest),
+        scan_options=_resolve_scan_options(args, cfg),
+    )
+    summary = (
+        f"{len(result.entries)} delta entries, {result.unchanged_count} unchanged skipped | "
+        f"~{result.delta_tokens:,} tok ({result.savings_ratio * 100:.1f}% saved vs {result.baseline_tokens:,} baseline) | "
+        f"{result.redaction_count} redactions"
+    )
+    _write_or_print(result.rendered, args.output, stdout, stderr, summary)
+    return 0
+
+
+def _cmd_watch(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
+    target = Path(args.path).resolve()
+    if not target.exists():
+        raise FileNotFoundError(f"Path does not exist: {args.path}")
+    if args.interval <= 0:
+        raise ValueError("--interval must be positive")
+    if args.max_cycles is not None and args.max_cycles <= 0:
+        raise ValueError("--max-cycles must be a positive integer")
+
+    cfg = _resolve_cfg(target, args)
+    budget = _resolve_effective_budget(args, cfg)
+    skel, auto_skel = _resolve_skeleton_modes(args, cfg)
+    fmt = _resolve_output_format(args, cfg)
+    redact = _resolve_redact(args, cfg)
+    smart_rank = True if args.smart_rank is True else bool(cfg.smart_rank)
+    kv_cache = True if args.kv_cache is True else bool(cfg.kv_cache)
+    repo_map = True if args.repo_map is True else bool(cfg.repo_map)
+
+    if args.cache is not None:
+        c_path = resolve_cache_path(target, args.cache if args.cache else None)
+        pack_cache = PackCache(c_path)
+    else:
+        pack_cache = PackCache()
+
+    pack_opts = PackOptions(
+        budget=budget,
+        skeleton=skel,
+        auto_skeleton=auto_skel,
+        output_format=fmt,
+        redact=redact,
+        scan_options=_resolve_scan_options(args, cfg),
+        smart_rank=smart_rank,
+        kv_cache_order=kv_cache,
+        include_repo_map=repo_map,
+        json_limits=cfg.json_limits,
+        cache=pack_cache,
+    )
+
+    out_path = Path(args.output) if args.output else None
+    watcher = ContextWatcher(
+        target,
+        output_path=out_path,
+        pack_options=pack_opts,
+        cache=pack_cache,
+        window_tokens=budget,
+    )
+
+    max_cycles = 1 if args.once else args.max_cycles
+
+    def _on_change(ev: WorkspaceChangeEvent, pack_res: PackResult) -> None:
+        if pack_cache.cache_path is not None:
+            pack_cache.save()
+        if args.as_json:
+            stdout.write(json.dumps(ev.to_dict()) + "\n")
+            stdout.flush()
+        elif out_path is not None:
+            stdout.write(format_watch_event_line(ev) + "\n")
+            stdout.flush()
+        else:
+            stdout.write(pack_res.rendered)
+            stdout.flush()
+            stderr.write(format_watch_event_line(ev) + "\n")
+
+    watcher.run(
+        poll_interval_sec=float(args.interval),
+        max_cycles=max_cycles,
+        on_event=_on_change,
+    )
+    return 0
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -2286,6 +2593,10 @@ def main(
             return _cmd_fetch(args, out, err)
         if args.command == "serve":
             return _cmd_serve(args, err)
+        if args.command == "delta":
+            return _cmd_delta(args, out, err)
+        if args.command == "watch":
+            return _cmd_watch(args, out, err)
     except BrokenPipeError:
         return 0
     except (FileNotFoundError, ValueError) as exc:
