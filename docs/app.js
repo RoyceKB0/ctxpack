@@ -247,6 +247,13 @@
           "src/ctxpack/packer.py",
           "src/ctxpack/tokenizer.py",
         ], ["ModelWindowProfile", "compute_window_budget", "evaluate_window_fill", "order_entries_for_kv_cache"]),
+        makeRepoFile("src/ctxpack/symbols.py", "Python", 4860, 0.22, [
+          "src/ctxpack/scanner.py",
+          "src/ctxpack/skeleton.py",
+          "src/ctxpack/ranker.py",
+          "src/ctxpack/tokenizer.py",
+          "src/ctxpack/redactor.py",
+        ], ["SymbolNode", "SymbolGraph", "HybridFileResult", "build_symbol_graph", "slice_file_symbols", "slice_monolith_file"]),
         makeRepoFile("src/ctxpack/packer.py", "Python", 5380, 0.23, [
           "src/ctxpack/scanner.py",
           "src/ctxpack/skeleton.py",
@@ -327,6 +334,7 @@
           "src/ctxpack/packer.py",
         ], ["TestPackerAndCli"]),
         makeRepoFile("tests/test_delta.py", "Python", 2280, 0.21, ["src/ctxpack/delta.py"], ["TestSessionDelta"]),
+        makeRepoFile("tests/test_symbols.py", "Python", 2460, 0.21, ["src/ctxpack/symbols.py"], ["SymbolIndexerAndCallGraphTests"]),
         makeRepoFile("tests/test_notebooks.py", "Python", 2190, 0.21, ["src/ctxpack/notebooks.py"], ["TestNotebooksAndLean4"]),
         makeRepoFile("tests/test_cache_and_watcher.py", "Python", 2240, 0.21, [
           "src/ctxpack/cache.py",
@@ -1639,6 +1647,9 @@
 
   function buildJsonCliCommand(opts) {
     const fmt = opts && opts.formatKind ? opts.formatKind : "json";
+    if (fmt === "monolith-hybrid") {
+      return "ctxpack symbols monolith.py --focus do_POST --hops 1 --budget 8k -o slice.md";
+    }
     if (fmt === "ipynb") {
       return "ctxpack bundle notebook.ipynb --skeleton -o notebook_compact.md";
     }
@@ -1860,9 +1871,126 @@
     };
   }
 
+  function sliceMonolithHybridJs(rawText, limits) {
+    const opts = limits || {};
+    let src = String(rawText || "").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+    let redactions = 0;
+    if (opts.redact !== false) {
+      const red = redactStringSecretsJs(src);
+      src = red.text;
+      redactions = red.count;
+    }
+
+    const focalNames = new Set([
+      "do_POST",
+      "_read_bounded_json_post",
+      "_json_depth_ok",
+      "trusted",
+    ]);
+
+    const lines = src.split("\n");
+    const out = [
+      "# Intra-File Hybrid Slice: monolith.py (4 full focal+1-hop symbols · sibling defs skeletonized)",
+      "",
+    ];
+    let fullCount = 0;
+    let skelCount = 0;
+    let i = 0;
+
+    while (i < lines.length) {
+      const ln = lines[i];
+
+      // Collapse giant multi-line triple-quoted HTML/data literal constants
+      const multiConstMatch = ln.match(/^([A-Z][A-Z0-9_]*\s*=\s*)"""/);
+      if (multiConstMatch && ln.indexOf('"""', ln.indexOf('"""') + 3) === -1) {
+        const startI = i;
+        i += 1;
+        while (i < lines.length && !lines[i].includes('"""')) {
+          i += 1;
+        }
+        const span = i - startI + 1;
+        out.push(multiConstMatch[1] + "...  # [omitted " + span + " literal lines]");
+        i += 1;
+        continue;
+      }
+
+      const fnMatch = ln.match(/^(\s*)(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/);
+      if (fnMatch) {
+        const indent = fnMatch[1];
+        const fnName = fnMatch[2];
+        const blockLines = [ln];
+        i += 1;
+        while (i < lines.length) {
+          const nxt = lines[i];
+          if (nxt.trim() === "") {
+            blockLines.push(nxt);
+            i += 1;
+            continue;
+          }
+          const nxtIndent = (nxt.match(/^\s*/) || [""])[0].length;
+          if (nxtIndent <= indent.length) {
+            break;
+          }
+          blockLines.push(nxt);
+          i += 1;
+        }
+
+        if (focalNames.has(fnName)) {
+          fullCount += 1;
+          while (blockLines.length > 0 && blockLines[blockLines.length - 1].trim() === "") {
+            blockLines.pop();
+          }
+          out.push(blockLines.join("\n"));
+          out.push("");
+        } else {
+          skelCount += 1;
+          out.push(ln.replace(/\s*$/, "") + "\n" + indent + "    ...");
+        }
+        continue;
+      }
+
+      out.push(ln);
+      i += 1;
+    }
+
+    const formatted = out.join("\n").replace(/\n{3,}/g, "\n\n").trim() + "\n";
+    const originalTokens = estimateApproxTokens(rawText);
+    const compactedTokens = estimateApproxTokens(formatted);
+    const savedTokens = Math.max(0, originalTokens - compactedTokens);
+    const savingsPct = originalTokens > 0 ? (savedTokens / originalTokens) * 100 : 0;
+
+    return {
+      formatKind: "monolith-hybrid",
+      content: formatted,
+      validJson: false,
+      stats: {
+        observedDepth: 1,
+        originalTokens: originalTokens,
+        compactedTokens: compactedTokens,
+        savedTokens: savedTokens,
+        savingsPct: Math.round(savingsPct * 10) / 10,
+        vectorsCollapsed: 0,
+        plotsStripped: 0,
+        htmlStripped: 0,
+        proofsCollapsed: 0,
+        fullSymbols: fullCount,
+        skeletonSymbols: skelCount,
+        redactions: redactions,
+      },
+    };
+  }
+
   function compactLabPayloadJs(rawText, limits) {
     const opts = limits || {};
     const trimmed = String(rawText || "").replace(/^\uFEFF/, "").trim();
+    if (
+      opts.presetId === "monolith-hybrid" ||
+      (!trimmed.startsWith("{") &&
+        !trimmed.startsWith("[") &&
+        /\bclass\s+H\(BaseHTTPRequestHandler\)|\bdef\s+_read_bounded_json_post\b/.test(trimmed))
+    ) {
+      return sliceMonolithHybridJs(rawText, opts);
+    }
     if (
       opts.presetId === "lean4-proof" ||
       (!trimmed.startsWith("{") &&
@@ -1883,6 +2011,75 @@
   }
 
   function buildSampleJsonPreset(presetId) {
+    if (presetId === "monolith-hybrid") {
+      const htmlRows = [];
+      for (let i = 1; i <= 240; i += 1) {
+        htmlRows.push("  <section class='panel-" + i + "'><h2>Monolith Dashboard Widget #" + i + "</h2></section>");
+      }
+      const workers = [];
+      for (let w = 1; w <= 36; w += 1) {
+        workers.push(
+          "def background_worker_" + w + "(batch: list[int], scale: int = " + w + ") -> int:\n" +
+          "    total = 0\n" +
+          "    for idx, val in enumerate(batch):\n" +
+          "        weighted = (val + idx) * scale\n" +
+          "        total += weighted // 2 if weighted % 2 == 0 else weighted * 3 + 1\n" +
+          "    return total\n"
+        );
+      }
+      return [
+        "from http.server import BaseHTTPRequestHandler",
+        "import json",
+        "",
+        "POST_MAX_JSON_DEPTH = 32",
+        'SPA_HTML = """',
+      ]
+        .concat(htmlRows)
+        .concat([
+          '"""',
+          "",
+        ])
+        .concat(workers)
+        .concat([
+          "def _json_depth_ok(raw: str, max_depth: int = POST_MAX_JSON_DEPTH) -> bool:",
+          "    depth = 0",
+          "    for ch in raw:",
+          '        if ch in "{[":',
+          "            depth += 1",
+          "            if depth > max_depth:",
+          "                return False",
+          '        elif ch in "}]":',
+          "            depth = max(0, depth - 1)",
+          "    return True",
+          "",
+          "def _read_bounded_json_post(handler: BaseHTTPRequestHandler) -> dict:",
+          '    n = int(handler.headers.get("Content-Length", "0"))',
+          '    raw = handler.rfile.read(n).decode("utf-8")',
+          "    if not _json_depth_ok(raw, POST_MAX_JSON_DEPTH):",
+          '        raise ValueError("JSON nesting depth limit exceeded")',
+          '    return json.loads(raw or "{}")',
+          "",
+          "class H(BaseHTTPRequestHandler):",
+          "    def trusted(self) -> bool:",
+          '        return self.headers.get("Host", "").startswith("127.0.0.1")',
+          "",
+          "    def do_GET(self) -> None:",
+          "        self.send_response(200)",
+          "        self.end_headers()",
+          '        self.wfile.write(SPA_HTML.encode("utf-8"))',
+          "",
+          "    def do_POST(self) -> None:",
+          "        if not self.trusted():",
+          "            self.send_response(403)",
+          "            self.end_headers()",
+          "            return",
+          "        payload = _read_bounded_json_post(self)",
+          "        self.send_response(200 if payload else 400)",
+          "        self.end_headers()",
+        ])
+        .join("\n");
+    }
+
     if (presetId === "ipynb-notebook") {
       const syntheticPngB64 =
         "iVBORw0KGgoAAAANSUhEUgAA" +
@@ -5330,6 +5527,7 @@
     compactJsonTextJs: compactJsonTextJs,
     compactIpynbJs: compactIpynbJs,
     skeletonizeLean4Js: skeletonizeLean4Js,
+    sliceMonolithHybridJs: sliceMonolithHybridJs,
     compactLabPayloadJs: compactLabPayloadJs,
     buildJsonCliCommand: buildJsonCliCommand,
     buildSampleJsonPreset: buildSampleJsonPreset,

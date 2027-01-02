@@ -91,8 +91,8 @@ class TestDocsStudioStaticIntegrity(unittest.TestCase):
             self.assertTrue(path.is_file(), f"Missing required studio asset: {path}")
             self.assertGreater(path.stat().st_size, 2500, f"Unexpectedly small studio file: {path}")
 
-    def test_version_1_5_0_displayed_in_studio_header_and_footer(self) -> None:
-        self.assertIn("v1.5.0", self.html_text)
+    def test_version_2_0_0_displayed_in_studio_header_and_footer(self) -> None:
+        self.assertIn("v2.0.0", self.html_text)
         self.assertIn("RoyceKB0/ctxpack@v1", self.html_text)
 
     def test_strict_same_origin_content_security_policy_enforced(self) -> None:
@@ -225,6 +225,7 @@ class TestDocsStudioStaticIntegrity(unittest.TestCase):
             self.inspector.data_json_presets,
             {
                 "rag-vector",
+                "monolith-hybrid",
                 "ipynb-notebook",
                 "lean4-proof",
                 "api-array",
@@ -291,6 +292,7 @@ class TestDocsStudioStaticIntegrity(unittest.TestCase):
             "function compactJsonTextJs(",
             "function compactIpynbJs(",
             "function skeletonizeLean4Js(",
+            "function sliceMonolithHybridJs(",
             "function compactLabPayloadJs(",
             "function simulateMultiTurnDelta(",
             "function buildDeltaCliCommand(",
@@ -1133,6 +1135,33 @@ class TestDocsStudioNodeRuntime(unittest.TestCase):
         self.assertTrue(res["skel0"])
         self.assertEqual(res["lang1"], "Lean")
         self.assertTrue(res["skel1"])
+
+    def test_monolith_intra_file_hybrid_slicer_preset_and_cli_command(self) -> None:
+        res = self._eval_studio_js(
+            """
+            const rawMono = S.buildSampleJsonPreset("monolith-hybrid");
+            const out = S.compactLabPayloadJs(rawMono, { presetId: "monolith-hybrid", redact: true });
+            const cli = S.buildJsonCliCommand({ formatKind: out.formatKind });
+            console.log(JSON.stringify({
+              formatKind: out.formatKind,
+              savingsPct: out.stats.savingsPct,
+              fullSymbols: out.stats.fullSymbols,
+              skeletonSymbols: out.stats.skeletonSymbols,
+              hasDoPostBody: out.content.includes("payload = _read_bounded_json_post(self)"),
+              hasSkelWorker: out.content.includes("def background_worker_1(") && !out.content.includes("weighted = (val + idx)"),
+              omittedHtml: out.content.includes("[omitted") && !out.content.includes("Widget #50"),
+              cli
+            }));
+            """
+        )
+        self.assertEqual(res["formatKind"], "monolith-hybrid")
+        self.assertGreater(float(res["savingsPct"]), 82.0)
+        self.assertEqual(res["fullSymbols"], 4)
+        self.assertGreaterEqual(int(res["skeletonSymbols"]), 35)
+        self.assertTrue(res["hasDoPostBody"])
+        self.assertTrue(res["hasSkelWorker"])
+        self.assertTrue(res["omittedHtml"])
+        self.assertIn("ctxpack symbols", str(res["cli"]))
 
 
 if __name__ == "__main__":
