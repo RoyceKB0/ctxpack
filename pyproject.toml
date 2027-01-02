@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ctxpack"
-version = "1.5.0"
-description = "Zero-dependency context window & MCP/HTTP suite: AST, JSON/SQL/CSV, Jupyter .ipynb & Lean 4 skeletonizer, multi-turn delta packer, SHA-256 cache/watcher, BM25 query filler, OpenAPI 3.1 + HTTP/stdio MCP server, and treemap studio"
+version = "2.0.0"
+description = "Zero-dependency context window & MCP/HTTP suite: intra-file monolith hybrid symbol slicer, AST/Lean 4/.ipynb/JSON skeletonizer, multi-turn delta packer, SHA-256 cache/watcher, BM25 query filler, OpenAPI 3.1 + 10-tool MCP server, and Studio"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
@@ -15,6 +15,8 @@ authors = [
 keywords = [
     "llm",
     "context-engineering",
+    "monolith-slicing",
+    "call-graph",
     "mcp",
     "model-context-protocol",
     "openapi",

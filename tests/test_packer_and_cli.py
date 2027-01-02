@@ -248,7 +248,7 @@ class PackerAndCliTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(ver.returncode, 0)
-        self.assertIn("ctxpack 1.5.0", ver.stdout)
+        self.assertIn("ctxpack 2.0.0", ver.stdout)
 
         cli_direct = subprocess.run(
             [sys.executable, "-W", "error", "-m", "ctxpack.cli", "--version"],
@@ -259,7 +259,7 @@ class PackerAndCliTests(unittest.TestCase):
         )
         self.assertEqual(cli_direct.returncode, 0)
         self.assertEqual(cli_direct.stderr, "")
-        self.assertIn("ctxpack 1.5.0", cli_direct.stdout)
+        self.assertIn("ctxpack 2.0.0", cli_direct.stdout)
 
         hlp = subprocess.run(
             [sys.executable, "-m", "ctxpack", "--help"],
@@ -286,6 +286,7 @@ class PackerAndCliTests(unittest.TestCase):
             "serve",
             "delta",
             "watch",
+            "symbols",
         ):
             self.assertIn(subcmd, hlp.stdout)
 
@@ -562,8 +563,8 @@ class PackerAndCliTests(unittest.TestCase):
         self.assertEqual(len(resp_lines), 2)
         init_resp = json.loads(resp_lines[0])
         tools_resp = json.loads(resp_lines[1])
-        self.assertEqual(init_resp["result"]["serverInfo"]["version"], "1.5.0")
-        self.assertEqual(len(tools_resp["result"]["tools"]), 9)
+        self.assertEqual(init_resp["result"]["serverInfo"]["version"], "2.0.0")
+        self.assertEqual(len(tools_resp["result"]["tools"]), 10)
 
     def test_auto_skeleton_compacts_bloated_json_sql_csv_and_yaml_in_repo(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -916,6 +917,250 @@ class PackerAndCliTests(unittest.TestCase):
             self.assertIn("theorem step_offset_comm (a b c : Nat)", by_path["Proofs.lean"].content)
             self.assertIn(":= by sorry", by_path["Proofs.lean"].content)
             self.assertNotIn("Nat.add_comm", by_path["Proofs.lean"].content)
+
+    def test_cli_symbols_focus_query_list_mermaid_and_hybrid_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            parts = ["import json\n"]
+            for idx in range(50):
+                parts.append(
+                    f"def helper_job_{idx}(x: int) -> int:\n"
+                    f"    val = (x + {idx}) * 3\n"
+                    "    return val + 1\n"
+                )
+            parts.append(
+                "def _json_depth_ok(raw: str) -> bool:\n"
+                "    return raw.count('[') <= 32\n\n"
+                "def do_POST(body: str) -> dict:\n"
+                "    if not _json_depth_ok(body):\n"
+                "        raise ValueError('depth limit')\n"
+                "    return json.loads(body)\n"
+            )
+            mono_path = root / "monolith.py"
+            mono_path.write_text("\n".join(parts), encoding="utf-8")
+
+            # 1. ctxpack symbols --focus do_POST --hops 1 --budget 900
+            out_focus = io.StringIO()
+            rc_focus = main(
+                [
+                    "symbols",
+                    str(mono_path),
+                    "--focus",
+                    "do_POST",
+                    "--hops",
+                    "1",
+                    "--budget",
+                    "900",
+                ],
+                stdout=out_focus,
+                stderr=io.StringIO(),
+            )
+            self.assertEqual(rc_focus, 0)
+            focus_md = out_focus.getvalue()
+            self.assertIn("if not _json_depth_ok(body):", focus_md)
+            self.assertNotIn("val = (x + 25) * 3", focus_md)
+
+            # 2. ctxpack symbols --query "do_POST json depth"
+            out_q = io.StringIO()
+            self.assertEqual(
+                main(
+                    ["symbols", str(mono_path), "--query", "do_POST json depth", "--budget", "900"],
+                    stdout=out_q,
+                    stderr=io.StringIO(),
+                ),
+                0,
+            )
+            self.assertIn("_json_depth_ok", out_q.getvalue())
+
+            # 3. ctxpack symbols --list --json & --graph mermaid
+            out_list = io.StringIO()
+            self.assertEqual(
+                main(["symbols", str(mono_path), "--list", "--json"], stdout=out_list),
+                0,
+            )
+            parsed_list = json.loads(out_list.getvalue())
+            self.assertEqual(parsed_list["total_symbols"], 52)
+
+            out_mmd = io.StringIO()
+            self.assertEqual(
+                main(["symbols", str(mono_path), "--graph", "mermaid", "--focus", "do_POST"], stdout=out_mmd),
+                0,
+            )
+            self.assertIn("flowchart LR", out_mmd.getvalue())
+
+            # 4. ctxpack query --hybrid & ctxpack bundle --focus monolith.py::do_POST --hybrid
+            out_q_hyb = io.StringIO()
+            self.assertEqual(
+                main(
+                    ["query", "do_POST json depth", str(root), "--budget", "900", "--hybrid"],
+                    stdout=out_q_hyb,
+                    stderr=io.StringIO(),
+                ),
+                0,
+            )
+            self.assertIn("[hybrid]", out_q_hyb.getvalue())
+
+            out_b_hyb = io.StringIO()
+            self.assertEqual(
+                main(
+                    [
+                        "bundle",
+                        str(root),
+                        "--focus",
+                        "monolith.py::do_POST",
+                        "--budget",
+                        "900",
+                        "--hybrid",
+                    ],
+                    stdout=out_b_hyb,
+                    stderr=io.StringIO(),
+                ),
+                0,
+            )
+            self.assertIn("[hybrid]", out_b_hyb.getvalue())
+
+            # 5. Error handling on directory or missing file
+            self.assertEqual(
+                main(["symbols", str(root)], stdout=io.StringIO(), stderr=io.StringIO()),
+                2,
+            )
+            self.assertEqual(
+                main(["symbols", str(root / "missing.py")], stdout=io.StringIO(), stderr=io.StringIO()),
+                2,
+            )
+
+    def test_cli_symbols_multi_focus_xml_format_and_output_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            fp = td / "service.py"
+            fp.write_text(
+                "def alpha() -> int:\n    return 1\n\n"
+                "def beta() -> int:\n    return 2\n\n"
+                "def gamma() -> int:\n    return 3\n",
+                encoding="utf-8",
+            )
+            out_xml_file = td / "slice.xml"
+            err = io.StringIO()
+            rc = main(
+                [
+                    "symbols",
+                    str(fp),
+                    "--focus",
+                    "alpha",
+                    "beta",
+                    "--hops",
+                    "0",
+                    "--format",
+                    "xml",
+                    "-o",
+                    str(out_xml_file),
+                ],
+                stdout=io.StringIO(),
+                stderr=err,
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue(out_xml_file.is_file())
+            xml_root = ET.fromstring(out_xml_file.read_text(encoding="utf-8"))
+            self.assertEqual(xml_root.tag, "hybrid_file")
+            self.assertEqual(xml_root.attrib["full_symbols"], "2")
+            self.assertEqual(xml_root.attrib["skeleton_symbols"], "1")
+
+    def test_cli_symbols_json_flag_and_window_shorthand(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = Path(tmp) / "router.ts"
+            fp.write_text(
+                "export function validate(s: string): boolean {\n  return s.length > 0;\n}\n\n"
+                "export function handle(s: string): boolean {\n  return validate(s);\n}\n",
+                encoding="utf-8",
+            )
+            out_json = io.StringIO()
+            rc = main(
+                ["symbols", str(fp), "--focus", "handle", "--window", "16k", "--json"],
+                stdout=out_json,
+                stderr=io.StringIO(),
+            )
+            self.assertEqual(rc, 0)
+            payload = json.loads(out_json.getvalue())
+            self.assertEqual(payload["mode"], "hybrid")
+            self.assertEqual(payload["metadata"]["full_symbols"], 2)
+
+    def test_cli_symbols_list_human_readable_table(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = Path(tmp) / "calc.py"
+            fp.write_text(
+                "def add(a: int, b: int) -> int:\n    return a + b\n\n"
+                "def double(x: int) -> int:\n    return add(x, x)\n",
+                encoding="utf-8",
+            )
+            out_txt = io.StringIO()
+            self.assertEqual(main(["symbols", str(fp), "--list"], stdout=out_txt), 0)
+            self.assertIn("Symbol Index: calc.py", out_txt.getvalue())
+            self.assertIn("calls: add", out_txt.getvalue())
+
+    def test_cli_symbols_no_redact_flag_preserves_raw_text_when_requested(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tok = "".join(["AK", "IA", "9X8Y7Z6W5V4U3T2S"])
+            fp = Path(tmp) / "cfg.py"
+            fp.write_text(f'def get_key() -> str:\n    return "{tok}"\n', encoding="utf-8")
+
+            red_out = io.StringIO()
+            self.assertEqual(
+                main(["symbols", str(fp), "--focus", "get_key"], stdout=red_out),
+                0,
+            )
+            self.assertNotIn(tok, red_out.getvalue())
+            self.assertIn("[REDACTED:AWS_KEY]", red_out.getvalue())
+
+            raw_out = io.StringIO()
+            self.assertEqual(
+                main(["symbols", str(fp), "--focus", "get_key", "--no-redact"], stdout=raw_out),
+                0,
+            )
+            self.assertIn(tok, raw_out.getvalue())
+
+    def test_cli_bundle_symbol_query_with_hybrid_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            parts = ["import math\n"]
+            for idx in range(40):
+                parts.append(f"def step_{idx}(v: int) -> int:\n    return (v + {idx}) * 2\n")
+            parts.append(
+                "def verify_merkle_proof(leaf: str) -> bool:\n"
+                "    return leaf.startswith('0x')\n"
+            )
+            (root / "crypto.py").write_text("\n".join(parts), encoding="utf-8")
+            out = io.StringIO()
+            rc = main(
+                [
+                    "bundle",
+                    str(root),
+                    "--hybrid",
+                    "--symbol-query",
+                    "merkle proof",
+                    "--budget",
+                    "800",
+                ],
+                stdout=out,
+                stderr=io.StringIO(),
+            )
+            self.assertEqual(rc, 0)
+            self.assertIn("[hybrid]", out.getvalue())
+            self.assertIn("leaf.startswith('0x')", out.getvalue())
+
+    def test_sdk_top_level_symbol_exports_accessible(self) -> None:
+        import ctxpack
+
+        self.assertEqual(ctxpack.__version__, "2.0.0")
+        for attr in (
+            "SymbolNode",
+            "SymbolGraph",
+            "HybridFileResult",
+            "build_symbol_graph",
+            "slice_file_symbols",
+            "slice_monolith_file",
+            "supports_symbol_slicing",
+        ):
+            self.assertTrue(hasattr(ctxpack, attr), f"Missing top-level export {attr}")
 
 
 if __name__ == "__main__":

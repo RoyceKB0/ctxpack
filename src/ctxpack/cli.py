@@ -1,4 +1,4 @@
-"""Command-line interface for ctxpack v1.5.0 (16-command context window & HTTP/MCP suite)."""
+"""Command-line interface for ctxpack v2.0.0 (17-command context window, monolith slicer & HTTP/MCP suite)."""
 
 from __future__ import annotations
 
@@ -53,9 +53,14 @@ from ctxpack.ranker import (
     rank_files_for_query,
     render_relevance_leaderboard,
 )
-from ctxpack.redactor import audit_files_for_secrets
-from ctxpack.scanner import ScanOptions, ScannedFile, scan_repository
+from ctxpack.redactor import audit_files_for_secrets, redact_secrets
+from ctxpack.scanner import ScanOptions, ScannedFile, detect_language, scan_repository
 from ctxpack.skeleton import skeletonize, supports_skeleton
+from ctxpack.symbols import (
+    build_symbol_graph,
+    format_symbol_list,
+    slice_monolith_file,
+)
 from ctxpack.tokenizer import GroupTokenStat, TokenProfile, profile_files
 from ctxpack.trace import pack_trace_from_repo
 from ctxpack.watcher import ContextWatcher, WorkspaceChangeEvent, format_watch_event_line
@@ -287,7 +292,7 @@ def _add_envelope_args(parser: argparse.ArgumentParser) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Construct the top-level ctxpack v1.5.0 CLI ArgumentParser (16 subcommands)."""
+    """Construct the top-level ctxpack v2.0.0 CLI ArgumentParser (17 subcommands)."""
     parser = argparse.ArgumentParser(
         prog="ctxpack",
         description=(
@@ -385,6 +390,18 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("both", "deps", "dependents"),
         default="both",
         help="Dependency traversal direction for --focus (default: both)",
+    )
+    bundle_parser.add_argument(
+        "--hybrid",
+        action="store_true",
+        default=False,
+        help="Slice oversized monolith files intra-file (full focal/call-graph symbols + skeleton siblings)",
+    )
+    bundle_parser.add_argument(
+        "--symbol-query",
+        default=None,
+        metavar="QUERY",
+        help="Optional intra-file BM25 query used to rank focal symbols when --hybrid is active",
     )
     bundle_parser.add_argument(
         "--json-max-depth",
@@ -998,6 +1015,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Order packed query context into 3-tier KV-cache prefix structure",
     )
     query_parser.add_argument(
+        "--hybrid",
+        action="store_true",
+        default=False,
+        help="Slice oversized matched monolith files intra-file instead of dropping all bodies to skeleton",
+    )
+    query_parser.add_argument(
         "--repo-map",
         action="store_true",
         default=None,
@@ -1366,6 +1389,85 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output context bundle file updated atomically on workspace changes",
     )
 
+    # 17. ctxpack symbols
+    symbols_parser = subparsers.add_parser(
+        "symbols",
+        help="Slice a single monolith file intra-file: keep focal & call-graph symbols in full and skeletonize sibling symbols",
+    )
+    symbols_parser.add_argument(
+        "file",
+        help="Target source file path to index or slice intra-file",
+    )
+    _add_config_args(symbols_parser)
+    _add_window_budget_args(symbols_parser)
+    symbols_parser.add_argument(
+        "--focus",
+        nargs="+",
+        action="extend",
+        default=[],
+        metavar="SYM",
+        help="Focal symbol name(s), Class.method selector(s), or wildcards (e.g. do_POST parse_*)",
+    )
+    symbols_parser.add_argument(
+        "--query",
+        "-q",
+        default=None,
+        metavar="QUERY",
+        help="Natural-language or code BM25 query used to rank focal symbols inside the file",
+    )
+    symbols_parser.add_argument(
+        "--hops",
+        type=int,
+        default=1,
+        metavar="N",
+        help="Intra-file call-graph expansion hops around focal symbols (default: 1)",
+    )
+    symbols_parser.add_argument(
+        "--direction",
+        choices=("both", "callees", "callers"),
+        default="both",
+        help="Intra-file call-graph traversal direction (default: both)",
+    )
+    sym_mode_group = symbols_parser.add_mutually_exclusive_group()
+    sym_mode_group.add_argument(
+        "--list",
+        action="store_true",
+        dest="list_only",
+        help="List all indexed functions, classes, methods, line spans, and call edges",
+    )
+    sym_mode_group.add_argument(
+        "--graph",
+        choices=("mermaid",),
+        default=None,
+        help="Render the intra-file symbol call graph as a Mermaid flowchart diagram",
+    )
+    symbols_parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit symbol index as JSON with --list (otherwise sets --format json)",
+    )
+    symbols_parser.add_argument(
+        "--format",
+        choices=("markdown", "xml", "json"),
+        default=None,
+        dest="output_format",
+        help="Output hybrid slice format: markdown (default), xml, or json",
+    )
+    symbols_parser.add_argument(
+        "--no-redact",
+        action="store_true",
+        default=None,
+        help="Disable automatic secret redaction",
+    )
+    symbols_parser.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        metavar="FILE",
+        help="Write hybrid slice, symbol list, or Mermaid graph to FILE instead of stdout",
+    )
+
     return parser
 
 
@@ -1686,6 +1788,8 @@ def _cmd_bundle(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int
         focus_hops=hops,
         focus_direction=args.direction,
         restrict_to_focus=False,
+        hybrid_monoliths=bool(getattr(args, "hybrid", False)),
+        symbol_query=getattr(args, "symbol_query", None),
         json_limits=j_limits,
         cache=pack_cache,
     )
@@ -2315,6 +2419,7 @@ def _cmd_query(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
         root_name=root_name,
         budget=budget,
         auto_skeleton=auto_skel,
+        hybrid_monoliths=bool(getattr(args, "hybrid", False)),
         kv_cache_order=kv_cache,
         include_repo_map=include_map,
         redact=redact,
@@ -2546,6 +2651,62 @@ def _cmd_watch(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     return 0
 
 
+def _cmd_symbols(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
+    target_file = Path(args.file)
+    if not target_file.exists():
+        raise FileNotFoundError(f"File does not exist: {args.file}")
+    if target_file.is_dir():
+        raise ValueError(f"Expected a source file for `ctxpack symbols`, got directory: {args.file}")
+
+    cfg = _resolve_cfg(target_file.parent.resolve(), args)
+    redact = _resolve_redact(args, cfg)
+
+    # Support multi-arg `--focus a b`, repeated `--focus`, and comma-separated `--focus a,b`
+    focus_targets: list[str] = []
+    for raw_item in args.focus or ():
+        for part in str(raw_item).split(","):
+            cleaned = part.strip()
+            if cleaned:
+                focus_targets.append(cleaned)
+
+    if args.list_only or args.graph is not None:
+        raw_text = target_file.read_text(encoding="utf-8", errors="replace")
+        if redact:
+            raw_text = redact_secrets(raw_text, file_path=target_file.name).text
+        lang = detect_language(target_file.name)
+        graph = build_symbol_graph(raw_text, language=lang, file_path=target_file.name)
+        if args.list_only:
+            rendered = format_symbol_list(graph, as_json=bool(args.as_json))
+            summary = f"{len(graph.symbols)} symbols indexed (~{graph.total_tokens:,} tokens)"
+        else:
+            rendered = graph.render_mermaid(focus=focus_targets)
+            summary = f"Mermaid symbol call graph ({len(graph.symbols)} symbols)"
+        _write_or_print(rendered, args.output, stdout, stderr, summary)
+        return 0
+
+    budget = _resolve_effective_budget(args, cfg)
+    fmt: BundleFormat = "json" if args.as_json else _resolve_output_format(args, cfg)
+    res = slice_monolith_file(
+        target_file,
+        targets=focus_targets,
+        query=args.query,
+        hops=int(args.hops),
+        direction=args.direction,
+        budget=budget,
+        redact=redact,
+        output_format=fmt,
+    )
+    summary = (
+        f"{res.full_symbol_count} full, {res.skeleton_symbol_count} skeleton, "
+        f"{res.elided_symbol_count} elided | "
+        f"~{res.hybrid_tokens:,} / ~{res.original_tokens:,} tok "
+        f"({res.compression_ratio * 100:.1f}% saved) | "
+        f"{res.redaction_count} redactions"
+    )
+    _write_or_print(res.rendered, args.output, stdout, stderr, summary)
+    return 0
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -2597,6 +2758,8 @@ def main(
             return _cmd_delta(args, out, err)
         if args.command == "watch":
             return _cmd_watch(args, out, err)
+        if args.command == "symbols":
+            return _cmd_symbols(args, out, err)
     except BrokenPipeError:
         return 0
     except (FileNotFoundError, ValueError) as exc:

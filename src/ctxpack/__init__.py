@@ -1,8 +1,8 @@
-"""ctxpack: Zero-dependency context window, multi-turn delta, JSON-limits, and MCP/HTTP engineering suite."""
+"""ctxpack: Zero-dependency context window, intra-file monolith hybrid slicer, multi-turn delta, JSON-limits, and MCP/HTTP suite."""
 
 from __future__ import annotations
 
-__version__ = "1.5.0"
+__version__ = "2.0.0"
 
 from ctxpack.cache import (
     CACHE_SCHEMA_VERSION,
@@ -197,6 +197,24 @@ from ctxpack.skeleton import (
     skeletonize,
     supports_skeleton,
 )
+from ctxpack.symbols import (
+    BRACE_SYMBOL_LANGUAGES,
+    SYMBOL_LANGUAGES,
+    HybridFileResult,
+    HybridSymbolEntry,
+    SymbolDirection,
+    SymbolGraph,
+    SymbolKind,
+    SymbolNode,
+    SymbolSearchHit,
+    build_symbol_graph,
+    format_hybrid_file_result,
+    format_symbol_list,
+    rank_symbols_for_query,
+    slice_file_symbols,
+    slice_monolith_file,
+    supports_symbol_slicing,
+)
 from ctxpack.tokenizer import (
     FileTokenStat,
     GroupTokenStat,
@@ -231,6 +249,7 @@ from ctxpack.watcher import (
 
 __all__ = [
     "__version__",
+    "BRACE_SYMBOL_LANGUAGES",
     "BundleFormat",
     "CACHE_SCHEMA_VERSION",
     "CachedFileArtifact",
@@ -275,6 +294,8 @@ __all__ = [
     "HttpFetchError",
     "HttpFetchLimits",
     "HttpServerLimits",
+    "HybridFileResult",
+    "HybridSymbolEntry",
     "JsonCompactionResult",
     "JsonCompactionStats",
     "JsonLimitExceededError",
@@ -297,6 +318,7 @@ __all__ = [
     "RedactionResult",
     "ResolvedFileTarget",
     "SPECIAL_SKELETON_LANGUAGES",
+    "SYMBOL_LANGUAGES",
     "ScanOptions",
     "ScannedFile",
     "SecretMatch",
@@ -307,6 +329,11 @@ __all__ = [
     "SliceRelation",
     "SpecialFormat",
     "SpecialSkeletonResult",
+    "SymbolDirection",
+    "SymbolGraph",
+    "SymbolKind",
+    "SymbolNode",
+    "SymbolSearchHit",
     "TokenBucketRateLimiter",
     "TokenProfile",
     "TraceBundleResult",
@@ -324,6 +351,7 @@ __all__ = [
     "build_manifest_from_hashes",
     "build_manifest_from_repository",
     "build_openapi_spec",
+    "build_symbol_graph",
     "build_trace_bundle",
     "client_accepts_gzip",
     "collect_git_diff",
@@ -352,6 +380,8 @@ __all__ = [
     "format_bundle",
     "format_delta_bundle",
     "format_diff_bundle",
+    "format_hybrid_file_result",
+    "format_symbol_list",
     "format_watch_event_line",
     "html_to_markdown",
     "if_none_match_matches",
@@ -381,6 +411,7 @@ __all__ = [
     "profile_files",
     "query_repository",
     "rank_files_for_query",
+    "rank_symbols_for_query",
     "redact_secrets",
     "render_http_envelope",
     "render_mermaid_graph",
@@ -402,6 +433,8 @@ __all__ = [
     "skeletonize_protobuf",
     "skeletonize_special",
     "slice_around",
+    "slice_file_symbols",
+    "slice_monolith_file",
     "split_files_into_chunks",
     "split_repository",
     "split_repository_chunks",
@@ -409,6 +442,7 @@ __all__ = [
     "supports_data_compaction",
     "supports_skeleton",
     "supports_special_skeleton",
+    "supports_symbol_slicing",
     "validate_json_structure",
     "validate_url_target",
 ]
