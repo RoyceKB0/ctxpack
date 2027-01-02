@@ -1014,6 +1014,107 @@ class HttpEnvelopesTests(unittest.TestCase):
         self.assertIn("README.md", blocks[0]["text"])
         self.assertIn("src/app/server.py", blocks[1]["text"])
 
+    def test_query_hybrid_monoliths_slices_giant_file_instead_of_dropping_bodies(self) -> None:
+        parts = ["import json\n"]
+        for idx in range(70):
+            parts.append(
+                f"def unrelated_worker_{idx}(n: int) -> int:\n"
+                "    acc = 0\n"
+                "    for k in range(12):\n"
+                f"        acc += (n + k) * {idx + 2}\n"
+                "    return acc\n"
+            )
+        parts.append(
+            "def _check_json_depth(raw: str) -> bool:\n"
+            "    return raw.count('[') <= 32\n\n"
+            "def do_POST(payload: str) -> dict:\n"
+            "    if not _check_json_depth(payload):\n"
+            "        raise ValueError('depth exceeded')\n"
+            "    return json.loads(payload)\n"
+        )
+        monolith_src = "\n".join(parts)
+        files = [
+            _make_scanned_file("README.md", "# Service\n"),
+            _make_scanned_file("src/monolith.py", monolith_src),
+        ]
+
+        # Without hybrid_monoliths, 4,500-token monolith cannot fit in 1,800 budget -> degrades to skeleton
+        plain_res, _ = pack_query_context(
+            "do_POST json depth",
+            files,
+            budget=1800,
+            auto_skeleton=True,
+            hybrid_monoliths=False,
+        )
+        plain_by_path = {e.rel_path: e for e in plain_res.entries}
+        self.assertEqual(plain_by_path["src/monolith.py"].mode, "skeleton")
+
+        # With hybrid_monoliths=True, monolith is packed as mode="hybrid" keeping do_POST in full!
+        hyb_res, _ = pack_query_context(
+            "do_POST json depth",
+            files,
+            budget=1800,
+            auto_skeleton=True,
+            hybrid_monoliths=True,
+        )
+        self.assertLessEqual(hyb_res.total_tokens, 1800)
+        self.assertEqual(hyb_res.hybrid_count, 1)
+        hyb_by_path = {e.rel_path: e for e in hyb_res.entries}
+        self.assertEqual(hyb_by_path["src/monolith.py"].mode, "hybrid")
+        self.assertIn("if not _check_json_depth(payload):", hyb_by_path["src/monolith.py"].content)
+        self.assertNotIn("acc += (n + k) * 20", hyb_by_path["src/monolith.py"].content)
+        self.assertIn("hybrid", hyb_res.rendered)
+
+    def test_packer_inline_symbol_focus_and_hybrid_xml_json_manifest_roundtrip(self) -> None:
+        from ctxpack.delta import build_manifest_from_files, manifest_from_dict, manifest_to_dict
+        from ctxpack.packer import PackOptions, pack_files
+
+        parts = ["import os\n"]
+        for idx in range(45):
+            parts.append(
+                f"def batch_job_{idx}(v: int) -> int:\n"
+                f"    step = v * {idx + 3}\n"
+                "    return step + 1\n"
+            )
+        parts.append(
+            "def verify_hmac(sig: str) -> bool:\n"
+            "    return sig.startswith('sha256=')\n\n"
+            "def handle_webhook(sig: str) -> str:\n"
+            "    return 'ok' if verify_hmac(sig) else 'denied'\n"
+        )
+        files = [
+            _make_scanned_file("README.md", "# Webhook\n"),
+            _make_scanned_file("src/webhook.py", "\n".join(parts)),
+        ]
+
+        for fmt in ("markdown", "xml", "json"):
+            res = pack_files(
+                files,
+                root_name="demo",
+                options=PackOptions(
+                    budget=1200,
+                    auto_skeleton=True,
+                    hybrid_monoliths=True,
+                    focus_targets=("src/webhook.py::handle_webhook",),
+                    output_format=fmt,  # type: ignore[arg-type]
+                ),
+            )
+            self.assertLessEqual(res.total_tokens, 1200)
+            self.assertEqual(res.hybrid_count, 1)
+            by_p = {e.rel_path: e for e in res.entries}
+            self.assertEqual(by_p["src/webhook.py"].mode, "hybrid")
+            self.assertIn("verify_hmac(sig)", by_p["src/webhook.py"].content)
+
+            if fmt == "json":
+                parsed = json.loads(res.rendered)
+                self.assertEqual(parsed["metadata"]["hybrid_files"], 1)
+            elif fmt == "xml":
+                self.assertIn('hybrid_files="1"', res.rendered)
+
+            manifest = build_manifest_from_files(files, pack_result=res)
+            restored = manifest_from_dict(manifest_to_dict(manifest))
+            self.assertEqual(restored.files["src/webhook.py"].mode, "hybrid")
+
 
 if __name__ == "__main__":
     unittest.main()

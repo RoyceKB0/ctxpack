@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from ctxpack.json_limits import JsonLimits
 
 BundleFormat = Literal["markdown", "xml", "json"]
-EntryMode = Literal["full", "skeleton"]
+EntryMode = Literal["full", "hybrid", "skeleton"]
 FocusDirection = Literal["both", "deps", "dependents"]
 
 _DOC_PRIORITY_NAMES: frozenset[str] = frozenset(
@@ -133,6 +133,9 @@ class PackOptions:
     focus_hops: int = 2
     focus_direction: FocusDirection = "both"
     restrict_to_focus: bool = False
+    hybrid_monoliths: bool = False
+    symbol_targets: Sequence[str] = field(default_factory=tuple)
+    symbol_query: str | None = None
     git_hotspots: Mapping[str, float] | None = None
     json_limits: JsonLimits | None = None
     data_limits: DataLimits | None = None
@@ -176,6 +179,11 @@ class PackResult:
         return sum(1 for e in self.entries if e.mode == "full")
 
     @property
+    def hybrid_count(self) -> int:
+        """Count of files sliced via intra-file hybrid symbol packing."""
+        return sum(1 for e in self.entries if e.mode == "hybrid")
+
+    @property
     def skeleton_count(self) -> int:
         """Count of files degraded to structural skeletons."""
         return sum(1 for e in self.entries if e.mode == "skeleton")
@@ -192,6 +200,9 @@ class _PreparedCandidate:
     skel_tokens: int
     can_skeletonize: bool
     redaction_count: int
+    hybrid_content: str = ""
+    hybrid_tokens: int = 0
+    can_hybridize: bool = False
 
 
 def compute_file_priority(
@@ -258,14 +269,20 @@ def _render_markdown_bundle(
 ) -> str:
     content_toks = sum(e.tokens for e in entries)
     full_cnt = sum(1 for e in entries if e.mode == "full")
+    hybrid_cnt = sum(1 for e in entries if e.mode == "hybrid")
     skel_cnt = sum(1 for e in entries if e.mode == "skeleton")
     budget_label = f" / {budget} budget" if budget is not None else ""
+    mode_breakdown = (
+        f"{full_cnt} full, {hybrid_cnt} hybrid, {skel_cnt} skeleton"
+        if hybrid_cnt > 0
+        else f"{full_cnt} full, {skel_cnt} skeleton"
+    )
 
     lines: list[str] = [
         f"# Context Bundle: {root_name}",
         "",
         (
-            f"- Files included: {len(entries)} ({full_cnt} full, {skel_cnt} skeleton)"
+            f"- Files included: {len(entries)} ({mode_breakdown})"
             f" | Omitted: {len(omitted_files)}"
             f" | Content tokens: ~{content_toks}{budget_label}"
             f" | Redactions: {redaction_count}"
@@ -317,8 +334,10 @@ def _render_xml_bundle(
 ) -> str:
     content_toks = sum(e.tokens for e in entries)
     full_cnt = sum(1 for e in entries if e.mode == "full")
+    hybrid_cnt = sum(1 for e in entries if e.mode == "hybrid")
     skel_cnt = sum(1 for e in entries if e.mode == "skeleton")
     budget_attr = f' budget="{budget}"' if budget is not None else ""
+    hybrid_attr = f' hybrid_files="{hybrid_cnt}"' if hybrid_cnt > 0 else ""
 
     lines: list[str] = [
         '<?xml version="1.0" encoding="UTF-8"?>',
@@ -327,6 +346,7 @@ def _render_xml_bundle(
             f" name={xml_quoteattr(_clean_xml_text(root_name))}"
             f' files_included="{len(entries)}"'
             f' full_files="{full_cnt}"'
+            f"{hybrid_attr}"
             f' skeleton_files="{skel_cnt}"'
             f' files_omitted="{len(omitted_files)}"'
             f' content_tokens="{content_toks}"'
@@ -376,18 +396,22 @@ def _render_json_bundle(
     redactions_by_kind: dict[str, int],
     repo_map: str = "",
 ) -> str:
+    hybrid_cnt = sum(1 for e in entries if e.mode == "hybrid")
+    meta_dict: dict[str, object] = {
+        "files_included": len(entries),
+        "full_files": sum(1 for e in entries if e.mode == "full"),
+        "skeleton_files": sum(1 for e in entries if e.mode == "skeleton"),
+        "files_omitted": len(omitted_files),
+        "content_tokens": sum(e.tokens for e in entries),
+        "budget": budget,
+        "redactions": redaction_count,
+        "redactions_by_kind": redactions_by_kind,
+    }
+    if hybrid_cnt > 0:
+        meta_dict["hybrid_files"] = hybrid_cnt
     payload: dict[str, object] = {
         "repository": root_name,
-        "metadata": {
-            "files_included": len(entries),
-            "full_files": sum(1 for e in entries if e.mode == "full"),
-            "skeleton_files": sum(1 for e in entries if e.mode == "skeleton"),
-            "files_omitted": len(omitted_files),
-            "content_tokens": sum(e.tokens for e in entries),
-            "budget": budget,
-            "redactions": redaction_count,
-            "redactions_by_kind": redactions_by_kind,
-        },
+        "metadata": meta_dict,
     }
     if repo_map:
         payload["repository_map"] = repo_map
@@ -455,6 +479,17 @@ def _base_header_overhead(output_format: BundleFormat, total_files: int) -> int:
 
 
 def _make_entry(cand: _PreparedCandidate, mode: EntryMode) -> PackedEntry:
+    if mode == "hybrid" and cand.can_hybridize:
+        return PackedEntry(
+            rel_path=cand.rel_path,
+            language=cand.language,
+            mode="hybrid",
+            content=cand.hybrid_content,
+            tokens=cand.hybrid_tokens,
+            original_tokens=cand.full_tokens,
+            priority=cand.priority,
+            redaction_count=cand.redaction_count,
+        )
     if mode == "skeleton" and cand.can_skeletonize:
         return PackedEntry(
             rel_path=cand.rel_path,
@@ -493,7 +528,21 @@ def pack_files(
     if opts.focus_hops < 0:
         raise ValueError("focus_hops must be >= 0")
 
-    need_graph = opts.smart_rank or opts.include_repo_map or bool(opts.focus_targets)
+    raw_file_focus_targets: list[str] = []
+    inline_symbol_by_file_hint: list[tuple[str, str]] = []
+    for ft in opts.focus_targets:
+        if "::" in ft:
+            f_part, sym_part = ft.split("::", 1)
+            f_part = f_part.strip()
+            sym_part = sym_part.strip()
+            if f_part:
+                raw_file_focus_targets.append(f_part)
+            if sym_part:
+                inline_symbol_by_file_hint.append((f_part, sym_part))
+        else:
+            raw_file_focus_targets.append(ft)
+
+    need_graph = opts.smart_rank or opts.include_repo_map or bool(raw_file_focus_targets)
     dep_graph = None
     slice_dist_by_path: dict[str, int] = {}
     focal_seed_paths: frozenset[str] = frozenset()
@@ -504,15 +553,15 @@ def pack_files(
 
         dep_graph = build_dependency_graph(files)
 
-        if opts.focus_targets:
+        if raw_file_focus_targets:
             sliced = slice_around(
                 dep_graph,
-                opts.focus_targets,
+                raw_file_focus_targets,
                 hops=opts.focus_hops,
                 direction=opts.focus_direction,
             )
             if not sliced:
-                joined = ", ".join(opts.focus_targets)
+                joined = ", ".join(raw_file_focus_targets)
                 raise ValueError(f"No scanned files matched focus target(s): {joined}")
             slice_dist_by_path = {s.rel_path: s.distance for s in sliced}
             focal_seed_paths = frozenset(s.rel_path for s in sliced if s.distance == 0)
@@ -528,8 +577,8 @@ def pack_files(
                     repo_map_text = render_repo_map(files, dep_graph, max_files=6)
                     if estimate_tokens(repo_map_text, is_code=True) > int(opts.budget * 0.45):
                         repo_map_text = ""
-    elif opts.focus_targets and not files:
-        joined = ", ".join(opts.focus_targets)
+    elif raw_file_focus_targets and not files:
+        joined = ", ".join(raw_file_focus_targets)
         raise ValueError(f"No scanned files matched focus target(s): {joined}")
 
     max_pagerank = 0.0
@@ -547,12 +596,16 @@ def pack_files(
     outside_focus_omitted: list[str] = []
 
     for f in files:
-        if opts.restrict_to_focus and opts.focus_targets and f.rel_path not in slice_dist_by_path:
+        if (
+            opts.restrict_to_focus
+            and raw_file_focus_targets
+            and f.rel_path not in slice_dist_by_path
+        ):
             outside_focus_omitted.append(f.rel_path)
             original_repo_tokens += estimate_file_tokens(f.rel_path, f.content, f.language)
             continue
 
-        need_skel = opts.skeleton or opts.auto_skeleton
+        need_skel = opts.skeleton or opts.auto_skeleton or opts.hybrid_monoliths
         can_skel = False
 
         if opts.cache is not None:
@@ -639,8 +692,54 @@ def pack_files(
     selected_modes: dict[str, EntryMode] = {}
     repo_map_cost = estimate_tokens(repo_map_text, is_code=True) if repo_map_text else 0
 
+    def _prepare_hybrid_candidate(c: _PreparedCandidate, cap_tokens: int | None) -> bool:
+        if c.can_hybridize:
+            return True
+        from ctxpack.symbols import slice_file_symbols, supports_symbol_slicing
+
+        if not supports_symbol_slicing(c.language):
+            return False
+
+        matched_syms: list[str] = list(opts.symbol_targets)
+        for f_hint, sym_name in inline_symbol_by_file_hint:
+            if not f_hint or c.rel_path == f_hint or c.rel_path.endswith("/" + f_hint) or Path(c.rel_path).name == Path(f_hint).name:
+                matched_syms.append(sym_name)
+
+        try:
+            hyb = slice_file_symbols(
+                c.full_content,
+                targets=matched_syms,
+                query=opts.symbol_query,
+                hops=max(1, min(opts.focus_hops, 2)),
+                budget=cap_tokens,
+                language=c.language,
+                file_path=c.rel_path,
+                redact=False,
+            )
+        except ValueError:
+            return False
+
+        if hyb.total_symbol_count == 0:
+            return False
+        if hyb.hybrid_tokens >= c.full_tokens and not matched_syms:
+            return False
+        c.can_hybridize = True
+        c.hybrid_content = hyb.content
+        c.hybrid_tokens = hyb.hybrid_tokens
+        return True
+
     if opts.budget is None:
         for c in candidates:
+            has_inline_sym = any(
+                not fh or c.rel_path == fh or c.rel_path.endswith("/" + fh) or Path(c.rel_path).name == Path(fh).name
+                for fh, _ in inline_symbol_by_file_hint
+            )
+            if opts.hybrid_monoliths and (
+                has_inline_sym or bool(opts.symbol_targets) or bool(opts.symbol_query)
+            ) and (not focal_seed_paths or c.rel_path in focal_seed_paths):
+                if _prepare_hybrid_candidate(c, None):
+                    selected_modes[c.rel_path] = "hybrid"
+                    continue
             if opts.skeleton and c.can_skeletonize:
                 selected_modes[c.rel_path] = "skeleton"
             elif opts.auto_skeleton and c.can_skeletonize and c.priority < 30.0:
@@ -651,15 +750,42 @@ def pack_files(
         per_file_wrap = _wrapper_overhead_per_file(opts.output_format)
         header_cost = _base_header_overhead(opts.output_format, len(candidates)) + repo_map_cost
         usable_budget = max(0, opts.budget - header_cost)
+        monolith_threshold = max(350, int(usable_budget * 0.40))
 
-        if opts.auto_skeleton:
+        if opts.hybrid_monoliths and usable_budget > 0:
+            hybrid_cap = max(120, int(usable_budget * 0.62))
+            for c in candidates:
+                is_focal_or_top = (c.rel_path in focal_seed_paths) or (not focal_seed_paths)
+                has_inline_sym = any(
+                    not fh or c.rel_path == fh or c.rel_path.endswith("/" + fh) or Path(c.rel_path).name == Path(fh).name
+                    for fh, _ in inline_symbol_by_file_hint
+                )
+                if is_focal_or_top and (
+                    c.full_tokens > monolith_threshold
+                    or has_inline_sym
+                    or bool(opts.symbol_targets)
+                    or bool(opts.symbol_query)
+                ):
+                    _prepare_hybrid_candidate(c, hybrid_cap)
+
+        if opts.auto_skeleton or opts.hybrid_monoliths:
             total_full_with_wrap = sum(c.full_tokens + per_file_wrap for c in candidates)
-            if total_full_with_wrap <= usable_budget:
+            has_explicit_sym_filter = bool(
+                inline_symbol_by_file_hint or opts.symbol_targets or opts.symbol_query
+            )
+            if total_full_with_wrap <= usable_budget and not (
+                opts.hybrid_monoliths and has_explicit_sym_filter
+            ):
                 for c in candidates:
                     selected_modes[c.rel_path] = "full"
             else:
                 top_upgrade_headroom = 0
                 for c in candidates:
+                    if c.can_hybridize:
+                        delta = c.hybrid_tokens - (c.skel_tokens if c.can_skeletonize else 0)
+                        if 0 < delta <= int(usable_budget * 0.65):
+                            top_upgrade_headroom = delta
+                        break
                     if c.can_skeletonize:
                         delta = c.full_tokens - c.skel_tokens
                         if 0 < delta <= int(usable_budget * 0.55):
@@ -669,26 +795,49 @@ def pack_files(
                 floor_cap = max(1, usable_budget - top_upgrade_headroom)
                 used = 0
                 for c in candidates:
-                    min_mode: EntryMode = "skeleton" if c.can_skeletonize else "full"
+                    min_mode: EntryMode = (
+                        "skeleton"
+                        if c.can_skeletonize
+                        else ("hybrid" if c.can_hybridize else "full")
+                    )
                     min_cost = (
-                        c.skel_tokens if min_mode == "skeleton" else c.full_tokens
+                        c.skel_tokens
+                        if min_mode == "skeleton"
+                        else (c.hybrid_tokens if min_mode == "hybrid" else c.full_tokens)
                     ) + per_file_wrap
                     if used + min_cost <= floor_cap:
                         selected_modes[c.rel_path] = min_mode
                         used += min_cost
 
                 for c in candidates:
-                    if selected_modes.get(c.rel_path) == "skeleton":
-                        delta = c.full_tokens - c.skel_tokens
-                        if delta > 0 and used + delta <= usable_budget:
-                            selected_modes[c.rel_path] = "full"
-                            used += delta
+                    cur_m = selected_modes.get(c.rel_path)
+                    if cur_m == "skeleton":
+                        prefer_hybrid_only = opts.hybrid_monoliths and (
+                            c.full_tokens > monolith_threshold or has_explicit_sym_filter
+                        )
+                        if not prefer_hybrid_only:
+                            full_delta = c.full_tokens - c.skel_tokens
+                            if full_delta > 0 and used + full_delta <= usable_budget:
+                                selected_modes[c.rel_path] = "full"
+                                used += full_delta
+                                continue
+                        if opts.hybrid_monoliths and c.can_hybridize:
+                            hyb_delta = c.hybrid_tokens - c.skel_tokens
+                            if used + hyb_delta <= usable_budget:
+                                selected_modes[c.rel_path] = "hybrid"
+                                used = max(0, used + hyb_delta)
 
                 for c in candidates:
                     if c.rel_path not in selected_modes:
-                        min_mode = "skeleton" if c.can_skeletonize else "full"
+                        min_mode = (
+                            "skeleton"
+                            if c.can_skeletonize
+                            else ("hybrid" if c.can_hybridize else "full")
+                        )
                         min_cost = (
-                            c.skel_tokens if min_mode == "skeleton" else c.full_tokens
+                            c.skel_tokens
+                            if min_mode == "skeleton"
+                            else (c.hybrid_tokens if min_mode == "hybrid" else c.full_tokens)
                         ) + per_file_wrap
                         if used + min_cost <= usable_budget:
                             selected_modes[c.rel_path] = min_mode
@@ -735,12 +884,33 @@ def pack_files(
     while opts.budget is not None and rendered_tokens > opts.budget:
         if selected_modes:
             downgraded = False
-            if opts.auto_skeleton:
+            if opts.auto_skeleton or opts.hybrid_monoliths:
                 for c in reversed(candidates):
-                    if selected_modes.get(c.rel_path) == "full" and c.can_skeletonize:
-                        selected_modes[c.rel_path] = "skeleton"
+                    cur_m = selected_modes.get(c.rel_path)
+                    if (
+                        cur_m == "full"
+                        and opts.hybrid_monoliths
+                        and c.can_hybridize
+                        and c.hybrid_tokens < c.full_tokens
+                    ):
+                        selected_modes[c.rel_path] = "hybrid"
                         downgraded = True
                         break
+                    if cur_m == "hybrid" and opts.hybrid_monoliths and c.hybrid_tokens > 140:
+                        over = max(32, rendered_tokens - opts.budget + 24)
+                        tighter_cap = max(90, c.hybrid_tokens - over)
+                        c.can_hybridize = False
+                        prev_hyb_tok = c.hybrid_tokens
+                        if _prepare_hybrid_candidate(c, tighter_cap) and c.hybrid_tokens < prev_hyb_tok:
+                            downgraded = True
+                            break
+                        c.can_hybridize = True
+                    if cur_m in ("full", "hybrid") and c.can_skeletonize:
+                        cur_tok = c.hybrid_tokens if cur_m == "hybrid" else c.full_tokens
+                        if c.skel_tokens < cur_tok:
+                            selected_modes[c.rel_path] = "skeleton"
+                            downgraded = True
+                            break
             if not downgraded:
                 for c in reversed(candidates):
                     if c.rel_path in selected_modes:

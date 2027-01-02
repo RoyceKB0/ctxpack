@@ -20,14 +20,14 @@ from ctxpack.skeleton import skeletonize, supports_skeleton
 from ctxpack.tokenizer import estimate_file_tokens, estimate_tokens
 
 MANIFEST_VERSION: str = "1.0"
-SUPPORTED_MANIFEST_VERSIONS: frozenset[str] = frozenset({"1.0", "1.5.0"})
+SUPPORTED_MANIFEST_VERSIONS: frozenset[str] = frozenset({"1.0", "1.5.0", "2.0.0"})
 MAX_MANIFEST_BYTES: int = 8 * 1024 * 1024
 MAX_MANIFEST_FILES: int = 50_000
 
 DeltaChangeKind = Literal["added", "modified", "deleted", "impacted_dependent"]
 DeltaPresentation = Literal["full", "surgical_diff", "skeleton", "tombstone"]
 
-_VALID_ENTRY_MODES: frozenset[str] = frozenset({"full", "skeleton"})
+_VALID_ENTRY_MODES: frozenset[str] = frozenset({"full", "hybrid", "skeleton"})
 _VALID_BUNDLE_FORMATS: frozenset[str] = frozenset({"markdown", "xml", "json"})
 _HEX_CHARS: frozenset[str] = frozenset("0123456789abcdefABCDEF")
 
@@ -539,9 +539,13 @@ def manifest_from_dict(
         mode_val = raw_rec["mode"]
         if not isinstance(mode_val, str) or mode_val not in _VALID_ENTRY_MODES:
             raise ValueError(
-                f"Manifest entry {norm_key!r} has invalid mode {mode_val!r} (expected 'full' or 'skeleton')"
+                f"Manifest entry {norm_key!r} has invalid mode {mode_val!r} (expected 'full', 'hybrid', or 'skeleton')"
             )
-        typed_mode: EntryMode = "skeleton" if mode_val == "skeleton" else "full"
+        typed_mode: EntryMode = (
+            "skeleton"
+            if mode_val == "skeleton"
+            else ("hybrid" if mode_val == "hybrid" else "full")
+        )
 
         tok_val = raw_rec["tokens"]
         if isinstance(tok_val, bool) or not isinstance(tok_val, int) or tok_val < 0:

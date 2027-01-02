@@ -131,6 +131,9 @@ class _QueryCandidate:
     skel_tokens: int
     can_skeletonize: bool
     redaction_count: int
+    hybrid_content: str = ""
+    hybrid_tokens: int = 0
+    can_hybridize: bool = False
 
 
 def _strip_doubled_consonant(stem: str) -> str:
@@ -495,6 +498,17 @@ def _base_header_overhead(output_format: BundleFormat, total_files: int) -> int:
 
 
 def _to_packed_entry(cand: _QueryCandidate, mode: EntryMode) -> PackedEntry:
+    if mode == "hybrid" and cand.can_hybridize:
+        return PackedEntry(
+            rel_path=cand.rel_path,
+            language=cand.language,
+            mode="hybrid",
+            content=cand.hybrid_content,
+            tokens=cand.hybrid_tokens,
+            original_tokens=cand.full_tokens,
+            priority=cand.hit.score,
+            redaction_count=cand.redaction_count,
+        )
     if mode == "skeleton" and cand.can_skeletonize:
         return PackedEntry(
             rel_path=cand.rel_path,
@@ -532,6 +546,7 @@ def pack_query_context(
     root_name: str = "repository",
     budget: int = 64_000,
     auto_skeleton: bool = True,
+    hybrid_monoliths: bool = False,
     kv_cache_order: bool = False,
     include_repo_map: bool = True,
     redact: bool = True,
@@ -633,8 +648,32 @@ def pack_query_context(
     usable_budget = max(0, budget - header_cost)
 
     selected_modes: dict[str, EntryMode] = {}
+    monolith_threshold = max(350, int(usable_budget * 0.40))
 
-    if not auto_skeleton:
+    def _try_prepare_query_hybrid(cand: _QueryCandidate, cap_tok: int) -> bool:
+        if cand.can_hybridize:
+            return True
+        from ctxpack.symbols import slice_file_symbols, supports_symbol_slicing
+
+        if not supports_symbol_slicing(cand.language) or cap_tok < 40:
+            return False
+        hyb = slice_file_symbols(
+            cand.full_content,
+            query=query,
+            hops=1,
+            budget=cap_tok,
+            language=cand.language,
+            file_path=cand.rel_path,
+            redact=False,
+        )
+        if hyb.total_symbol_count == 0 or hyb.hybrid_tokens >= cand.full_tokens:
+            return False
+        cand.can_hybridize = True
+        cand.hybrid_content = hyb.content
+        cand.hybrid_tokens = hyb.hybrid_tokens
+        return True
+
+    if not auto_skeleton and not hybrid_monoliths:
         used = 0
         for c in candidates:
             cost = c.full_tokens + per_file_wrap
@@ -643,12 +682,14 @@ def pack_query_context(
                 used += cost
     else:
         total_all_full = sum(c.full_tokens + per_file_wrap for c in candidates)
-        if total_all_full <= usable_budget:
+        if total_all_full <= usable_budget and not (
+            hybrid_monoliths and any(c.full_tokens > monolith_threshold for c in candidates)
+        ):
             for c in candidates:
                 selected_modes[c.rel_path] = "full"
         else:
-            # Phase 1: Reserve up to 62% of usable_budget for full-fidelity top primary matches
-            # (always allowing the #1 match in full if it fits inside usable_budget).
+            # Phase 1: Reserve up to 62% of usable_budget for full-fidelity (or hybrid monolith)
+            # top primary matches.
             primary_full_cap = max(1, int(usable_budget * 0.62))
             used = 0
             for idx, c in enumerate(candidates):
@@ -656,33 +697,63 @@ def pack_query_context(
                     break
                 full_cost = c.full_tokens + per_file_wrap
                 cap = usable_budget if idx == 0 else primary_full_cap
+
+                if hybrid_monoliths and c.full_tokens > monolith_threshold:
+                    hyb_cap = max(80, min(primary_full_cap, usable_budget - used) - per_file_wrap)
+                    if _try_prepare_query_hybrid(c, hyb_cap):
+                        hyb_cost = c.hybrid_tokens + per_file_wrap
+                        if used + hyb_cost <= cap:
+                            selected_modes[c.rel_path] = "hybrid"
+                            used += hyb_cost
+                            continue
+
                 if used + full_cost <= cap:
                     selected_modes[c.rel_path] = "full"
                     used += full_cost
+                elif hybrid_monoliths:
+                    hyb_cap = max(80, min(cap, usable_budget) - used - per_file_wrap)
+                    if _try_prepare_query_hybrid(c, hyb_cap):
+                        hyb_cost = c.hybrid_tokens + per_file_wrap
+                        if used + hyb_cost <= usable_budget:
+                            selected_modes[c.rel_path] = "hybrid"
+                            used += hyb_cost
+                            continue
+                    break
                 else:
                     break
 
             # Phase 2: Fill remaining budget across supporting 1-hop graph neighbors and secondary
             # files using structural skeletons to maximize repository architectural coverage.
-            for c in candidates:
-                if c.rel_path in selected_modes:
-                    continue
-                min_mode: EntryMode = "skeleton" if c.can_skeletonize else "full"
-                min_cost = (
-                    c.skel_tokens if min_mode == "skeleton" else c.full_tokens
-                ) + per_file_wrap
-                if used + min_cost <= usable_budget:
-                    selected_modes[c.rel_path] = min_mode
-                    used += min_cost
+            if auto_skeleton:
+                for c in candidates:
+                    if c.rel_path in selected_modes:
+                        continue
+                    min_mode: EntryMode = "skeleton" if c.can_skeletonize else "full"
+                    min_cost = (
+                        c.skel_tokens if min_mode == "skeleton" else c.full_tokens
+                    ) + per_file_wrap
+                    if used + min_cost <= usable_budget:
+                        selected_modes[c.rel_path] = min_mode
+                        used += min_cost
 
-            # Phase 3: Spend any remaining headroom upgrading skeletonized files -> full
+            # Phase 3: Spend any remaining headroom upgrading skeletonized files -> full (or hybrid)
             # strictly in descending relevance order right up to usable_budget.
             for c in candidates:
                 if selected_modes.get(c.rel_path) == "skeleton":
-                    delta = c.full_tokens - c.skel_tokens
-                    if delta > 0 and used + delta <= usable_budget:
-                        selected_modes[c.rel_path] = "full"
-                        used += delta
+                    prefer_hybrid = hybrid_monoliths and c.full_tokens > monolith_threshold
+                    if not prefer_hybrid:
+                        delta = c.full_tokens - c.skel_tokens
+                        if delta > 0 and used + delta <= usable_budget:
+                            selected_modes[c.rel_path] = "full"
+                            used += delta
+                            continue
+                    if hybrid_monoliths and c.hit.bm25_score > 0.0:
+                        rem = usable_budget - used + c.skel_tokens
+                        if _try_prepare_query_hybrid(c, rem):
+                            hyb_delta = c.hybrid_tokens - c.skel_tokens
+                            if used + hyb_delta <= usable_budget:
+                                selected_modes[c.rel_path] = "hybrid"
+                                used = max(0, used + hyb_delta)
 
     focal_set = frozenset(focal_paths)
 
@@ -717,12 +788,33 @@ def pack_query_context(
     # Never drop the last remaining matched file before shedding optional map/leaderboard metadata.
     while rendered_tokens > budget:
         downgraded = False
-        if auto_skeleton and selected_modes:
+        if (auto_skeleton or hybrid_monoliths) and selected_modes:
             for c in reversed(candidates):
-                if selected_modes.get(c.rel_path) == "full" and c.can_skeletonize:
-                    selected_modes[c.rel_path] = "skeleton"
+                cur_m = selected_modes.get(c.rel_path)
+                if (
+                    cur_m == "full"
+                    and hybrid_monoliths
+                    and c.can_hybridize
+                    and c.hybrid_tokens < c.full_tokens
+                ):
+                    selected_modes[c.rel_path] = "hybrid"
                     downgraded = True
                     break
+                if cur_m == "hybrid" and hybrid_monoliths and c.hybrid_tokens > 140:
+                    over = max(32, rendered_tokens - budget + 24)
+                    tighter_cap = max(90, c.hybrid_tokens - over)
+                    c.can_hybridize = False
+                    prev_hyb_tok = c.hybrid_tokens
+                    if _try_prepare_query_hybrid(c, tighter_cap) and c.hybrid_tokens < prev_hyb_tok:
+                        downgraded = True
+                        break
+                    c.can_hybridize = True
+                if cur_m in ("full", "hybrid") and c.can_skeletonize:
+                    cur_tok = c.hybrid_tokens if cur_m == "hybrid" else c.full_tokens
+                    if c.skel_tokens < cur_tok:
+                        selected_modes[c.rel_path] = "skeleton"
+                        downgraded = True
+                        break
 
         if not downgraded:
             if len(selected_modes) > 1:
@@ -816,6 +908,7 @@ def query_repository(
     model: str | None = None,
     window: str | int | None = None,
     auto_skeleton: bool = True,
+    hybrid_monoliths: bool = False,
     kv_cache_order: bool = False,
     include_repo_map: bool = True,
     redact: bool = True,
@@ -839,6 +932,7 @@ def query_repository(
         root_name=root_name,
         budget=resolved_budget,
         auto_skeleton=auto_skeleton,
+        hybrid_monoliths=hybrid_monoliths,
         kv_cache_order=kv_cache_order,
         include_repo_map=include_repo_map,
         redact=redact,
