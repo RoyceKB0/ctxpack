@@ -2045,12 +2045,228 @@ body {
   padding: 5px 8px 5px 11px;
 }
 
+/* V1.5.0 MULTI-TURN DELTA SIMULATOR & AUTOMATION EXPORTER */
+.delta-card,
+.automation-card {
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.delta-header,
+.automation-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.delta-workbench-grid {
+  display: grid;
+  grid-template-columns: 1fr 1.25fr;
+  gap: 14px;
+}
+
+.delta-controls-col,
+.delta-telemetry-col {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  min-width: 0;
+}
+
+.delta-toggles-row {
+  display: flex;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.delta-picker-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.delta-files-picker {
+  max-height: 165px;
+  overflow-y: auto;
+  background: var(--bg-code);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-xs);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.delta-file-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 7px;
+  border-radius: 4px;
+  background: var(--bg-elevated);
+  border: 1px solid transparent;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.delta-file-row.is-edited {
+  border-color: rgba(59, 130, 246, 0.55);
+  background: rgba(59, 130, 246, 0.13);
+}
+
+.delta-file-row.is-deleted {
+  border-color: rgba(239, 68, 68, 0.55);
+  background: rgba(239, 68, 68, 0.12);
+}
+
+.delta-file-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  cursor: pointer;
+  flex: 1;
+}
+
+.delta-file-check span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.delta-del-btn {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 3px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-code);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.delta-del-btn.active {
+  background: var(--err-bg);
+  border-color: var(--err);
+  color: #fca5a5;
+}
+
+.delta-gauge-box,
+.delta-payload-box {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.delta-compare-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.delta-bar-row {
+  display: grid;
+  grid-template-columns: 104px 1fr 86px;
+  align-items: center;
+  gap: 9px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.delta-bar-label {
+  color: var(--text-secondary);
+}
+
+.delta-track {
+  height: 12px;
+  background: var(--bg-code);
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.delta-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.2s ease;
+}
+
+.naive-fill {
+  background: linear-gradient(90deg, #64748b 0%, #475569 100%);
+}
+
+.surgical-fill {
+  background: linear-gradient(90deg, #10b981 0%, #3b82f6 100%);
+}
+
+.delta-bar-val {
+  text-align: right;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.delta-payload-list {
+  max-height: 108px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.delta-entry-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 7px;
+  border-radius: 4px;
+  background: var(--bg-code);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.delta-kind-pill {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 3px;
+}
+
+.kind-modified { background: rgba(59, 130, 246, 0.22); color: #93c5fd; }
+.kind-dependent { background: rgba(245, 158, 11, 0.2); color: #fde68a; }
+.kind-deleted { background: rgba(239, 68, 68, 0.22); color: #fca5a5; }
+.kind-baseline { background: rgba(139, 92, 246, 0.22); color: #c4b5fd; }
+
+.automation-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.automation-pre {
+  min-height: 175px;
+  max-height: 245px;
+}
+
 /* RESPONSIVE */
 @media (max-width: 1180px) {
   .sim-controls-grid {
     grid-template-columns: 1fr;
   }
   .workbench-grid {
+    grid-template-columns: 1fr;
+  }
+  .delta-workbench-grid {
     grid-template-columns: 1fr;
   }
   .labs-dual-grid {

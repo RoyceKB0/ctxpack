@@ -92,6 +92,8 @@
     "JSON",
     "YAML",
     "SQL",
+    "Jupyter",
+    "Lean",
   ]);
 
   const PRIORITY_JSON_KEYS = [
@@ -118,6 +120,8 @@
     Go: { fill: "#059669", skelFill: "#0c5e45", accent: "#34d399" },
     "C#": { fill: "#7c3aed", skelFill: "#52289c", accent: "#c084fc" },
     Rust: { fill: "#ea580c", skelFill: "#963b0d", accent: "#fb923c" },
+    Lean: { fill: "#0d9488", skelFill: "#115e59", accent: "#2dd4bf" },
+    Jupyter: { fill: "#d97706", skelFill: "#854d0e", accent: "#fbbf24" },
     Docs: { fill: "#ca8a04", skelFill: "#7c5709", accent: "#facc15" },
   };
 
@@ -166,19 +170,20 @@
     ctxpack: {
       id: "ctxpack",
       name: "ctxpack",
-      title: "ctxpack v1.2 (Python Context Engine)",
+      title: "ctxpack v1.5 (Python Context Engine)",
       queryPresets: [
+        "delta session manifest dependents",
+        "ipynb lean4 proof skeletonizer",
         "json depth limit http server",
         "pagerank blast radius slice",
-        "bm25 query anthropic envelope",
-        "ssrf redirect fetch redactor",
       ],
       files: [
-        makeRepoFile("README.md", "Markdown", 2960, 1.0, [], ["Architecture", "14 CLI Subcommands", "HTTP & MCP"]),
-        makeRepoFile("pyproject.toml", "TOML", 480, 1.0, [], ["project", "project.scripts", "tool.ctxpack"]),
-        makeRepoFile(".ctxpack.toml", "TOML", 350, 1.0, [], ["json_limits", "http", "profiles.review"]),
-        makeRepoFile(".github/workflows/ci.yml", "YAML", 540, 1.0, [], ["jobs.test", "matrix.python-version"]),
-        makeRepoFile("src/ctxpack/__init__.py", "Python", 510, 0.45, [
+        makeRepoFile("README.md", "Markdown", 3240, 1.0, [], ["Architecture", "16 CLI Subcommands", "GitHub Action"]),
+        makeRepoFile("pyproject.toml", "TOML", 490, 1.0, [], ["project", "project.scripts", "tool.ctxpack"]),
+        makeRepoFile(".ctxpack.toml", "TOML", 370, 1.0, [], ["json_limits", "http", "profiles.pr-review"]),
+        makeRepoFile("action.yml", "YAML", 620, 0.45, [], ["inputs.mode", "inputs.window", "runs.composite"]),
+        makeRepoFile(".github/workflows/ci.yml", "YAML", 580, 1.0, [], ["jobs.test", "uses: ./"]),
+        makeRepoFile("src/ctxpack/__init__.py", "Python", 560, 0.45, [
           "src/ctxpack/packer.py",
           "src/ctxpack/skeleton.py",
           "src/ctxpack/graph.py",
@@ -188,9 +193,13 @@
           "src/ctxpack/http_server.py",
           "src/ctxpack/ranker.py",
           "src/ctxpack/envelopes.py",
+          "src/ctxpack/cache.py",
+          "src/ctxpack/watcher.py",
+          "src/ctxpack/delta.py",
+          "src/ctxpack/notebooks.py",
         ], ["__version__", "__all__"]),
         makeRepoFile("src/ctxpack/__main__.py", "Python", 140, 0.6, ["src/ctxpack/cli.py"], ["main"]),
-        makeRepoFile("src/ctxpack/scanner.py", "Python", 2480, 0.25, [], ["ScanOptions", "ScannedFile", "scan_repository"]),
+        makeRepoFile("src/ctxpack/scanner.py", "Python", 2560, 0.25, [], ["ScanOptions", "ScannedFile", "scan_repository"]),
         makeRepoFile("src/ctxpack/tokenizer.py", "Python", 1960, 0.27, ["src/ctxpack/scanner.py"], ["TokenProfile", "estimate_tokens", "profile_files"]),
         makeRepoFile("src/ctxpack/redactor.py", "Python", 2340, 0.24, ["src/ctxpack/scanner.py"], ["SecretFinding", "redact_secrets", "audit_files_for_secrets"]),
         makeRepoFile("src/ctxpack/json_limits.py", "Python", 3460, 0.24, [
@@ -201,18 +210,44 @@
           "src/ctxpack/tokenizer.py",
           "src/ctxpack/redactor.py",
         ], ["DataLimits", "compact_structured_data", "supports_data_compaction"]),
-        makeRepoFile("src/ctxpack/skeleton.py", "Python", 4780, 0.22, [
+        makeRepoFile("src/ctxpack/notebooks.py", "Python", 3380, 0.23, [
+          "src/ctxpack/tokenizer.py",
+          "src/ctxpack/redactor.py",
+          "src/ctxpack/json_limits.py",
+        ], ["SpecialSkeletonResult", "compact_ipynb", "skeletonize_lean4", "skeletonize_special"]),
+        makeRepoFile("src/ctxpack/skeleton.py", "Python", 4890, 0.22, [
           "src/ctxpack/tokenizer.py",
           "src/ctxpack/json_limits.py",
           "src/ctxpack/data_compact.py",
+          "src/ctxpack/notebooks.py",
         ], ["SkeletonResult", "skeletonize", "supports_skeleton"]),
-        makeRepoFile("src/ctxpack/config.py", "Python", 1980, 0.26, [], ["CtxpackConfig", "load_config", "resolve_profile"]),
+        makeRepoFile("src/ctxpack/cache.py", "Python", 2740, 0.24, [
+          "src/ctxpack/scanner.py",
+          "src/ctxpack/tokenizer.py",
+          "src/ctxpack/skeleton.py",
+          "src/ctxpack/redactor.py",
+        ], ["CachedFileArtifact", "CacheStats", "PackCache"]),
+        makeRepoFile("src/ctxpack/watcher.py", "Python", 2480, 0.24, [
+          "src/ctxpack/cache.py",
+          "src/ctxpack/packer.py",
+          "src/ctxpack/scanner.py",
+        ], ["WorkspaceChangeEvent", "ContextWatcher"]),
+        makeRepoFile("src/ctxpack/delta.py", "Python", 3720, 0.23, [
+          "src/ctxpack/scanner.py",
+          "src/ctxpack/skeleton.py",
+          "src/ctxpack/redactor.py",
+          "src/ctxpack/graph.py",
+          "src/ctxpack/packer.py",
+        ], ["SessionManifest", "DeltaEntry", "DeltaBundleResult", "compute_session_delta", "pack_delta_repository"]),
+        makeRepoFile("src/ctxpack/config.py", "Python", 2040, 0.26, [
+          "src/ctxpack/json_limits.py",
+        ], ["CtxpackConfig", "load_config", "resolve_profile"]),
         makeRepoFile("src/ctxpack/graph.py", "Python", 4180, 0.24, ["src/ctxpack/scanner.py"], ["GraphNode", "DependencyGraph", "build_dependency_graph", "slice_around", "render_repo_map"]),
         makeRepoFile("src/ctxpack/models.py", "Python", 2890, 0.26, [
           "src/ctxpack/packer.py",
           "src/ctxpack/tokenizer.py",
         ], ["ModelWindowProfile", "compute_window_budget", "evaluate_window_fill", "order_entries_for_kv_cache"]),
-        makeRepoFile("src/ctxpack/packer.py", "Python", 5280, 0.23, [
+        makeRepoFile("src/ctxpack/packer.py", "Python", 5380, 0.23, [
           "src/ctxpack/scanner.py",
           "src/ctxpack/skeleton.py",
           "src/ctxpack/tokenizer.py",
@@ -220,6 +255,7 @@
           "src/ctxpack/graph.py",
           "src/ctxpack/models.py",
           "src/ctxpack/json_limits.py",
+          "src/ctxpack/cache.py",
         ], ["PackOptions", "PackedEntry", "PackResult", "compute_file_priority", "pack_files", "pack_repository"]),
         makeRepoFile("src/ctxpack/ranker.py", "Python", 2940, 0.24, [
           "src/ctxpack/scanner.py",
@@ -236,12 +272,14 @@
           "src/ctxpack/packer.py",
           "src/ctxpack/json_limits.py",
         ], ["HttpFetchLimits", "validate_url_target", "html_to_markdown", "fetch_url_context", "pack_urls"]),
-        makeRepoFile("src/ctxpack/http_server.py", "Python", 4640, 0.23, [
+        makeRepoFile("src/ctxpack/http_server.py", "Python", 5120, 0.23, [
           "src/ctxpack/packer.py",
           "src/ctxpack/graph.py",
           "src/ctxpack/json_limits.py",
           "src/ctxpack/mcp_server.py",
           "src/ctxpack/models.py",
+          "src/ctxpack/delta.py",
+          "src/ctxpack/watcher.py",
         ], ["HttpServerLimits", "CtxpackHTTPServer", "create_http_server", "run_http_server"]),
         makeRepoFile("src/ctxpack/chunker.py", "Python", 3150, 0.24, [
           "src/ctxpack/scanner.py",
@@ -259,14 +297,14 @@
           "src/ctxpack/skeleton.py",
           "src/ctxpack/graph.py",
         ], ["TraceFrame", "parse_trace_frames", "pack_trace_from_repo"]),
-        makeRepoFile("src/ctxpack/mcp_server.py", "Python", 3620, 0.24, [
+        makeRepoFile("src/ctxpack/mcp_server.py", "Python", 3680, 0.24, [
           "src/ctxpack/packer.py",
           "src/ctxpack/graph.py",
           "src/ctxpack/trace.py",
           "src/ctxpack/git_ctx.py",
           "src/ctxpack/models.py",
         ], ["McpJsonLimits", "CtxpackMcpServer", "serve_stdio"]),
-        makeRepoFile("src/ctxpack/cli.py", "Python", 4950, 0.23, [
+        makeRepoFile("src/ctxpack/cli.py", "Python", 5320, 0.23, [
           "src/ctxpack/config.py",
           "src/ctxpack/packer.py",
           "src/ctxpack/graph.py",
@@ -280,19 +318,21 @@
           "src/ctxpack/http_server.py",
           "src/ctxpack/ranker.py",
           "src/ctxpack/envelopes.py",
+          "src/ctxpack/cache.py",
+          "src/ctxpack/watcher.py",
+          "src/ctxpack/delta.py",
         ], ["build_parser", "render_tree_report", "main"]),
-        makeRepoFile("tests/test_packer_and_cli.py", "Python", 2880, 0.21, [
+        makeRepoFile("tests/test_packer_and_cli.py", "Python", 3120, 0.21, [
           "src/ctxpack/cli.py",
           "src/ctxpack/packer.py",
         ], ["TestPackerAndCli"]),
-        makeRepoFile("tests/test_json_limits.py", "Python", 2140, 0.21, ["src/ctxpack/json_limits.py"], ["TestJsonLimits"]),
-        makeRepoFile("tests/test_http_server.py", "Python", 2360, 0.21, ["src/ctxpack/http_server.py"], ["TestHttpServer"]),
-        makeRepoFile("tests/test_http_fetch.py", "Python", 2120, 0.21, ["src/ctxpack/http_fetch.py"], ["TestHttpFetchSsrf"]),
-        makeRepoFile("tests/test_query_data_envelopes.py", "Python", 2240, 0.21, [
-          "src/ctxpack/ranker.py",
-          "src/ctxpack/data_compact.py",
-          "src/ctxpack/envelopes.py",
-        ], ["TestQueryRankerAndEnvelopes"]),
+        makeRepoFile("tests/test_delta.py", "Python", 2280, 0.21, ["src/ctxpack/delta.py"], ["TestSessionDelta"]),
+        makeRepoFile("tests/test_notebooks.py", "Python", 2190, 0.21, ["src/ctxpack/notebooks.py"], ["TestNotebooksAndLean4"]),
+        makeRepoFile("tests/test_cache_and_watcher.py", "Python", 2240, 0.21, [
+          "src/ctxpack/cache.py",
+          "src/ctxpack/watcher.py",
+        ], ["TestCacheAndWatcher"]),
+        makeRepoFile("tests/test_http_server.py", "Python", 2640, 0.21, ["src/ctxpack/http_server.py"], ["TestHttpServer"]),
       ],
     },
 
@@ -1598,6 +1638,13 @@
   }
 
   function buildJsonCliCommand(opts) {
+    const fmt = opts && opts.formatKind ? opts.formatKind : "json";
+    if (fmt === "ipynb") {
+      return "ctxpack bundle notebook.ipynb --skeleton -o notebook_compact.md";
+    }
+    if (fmt === "lean4") {
+      return "ctxpack bundle Theorem.lean --skeleton -o theorem_skel.md";
+    }
     const parts = ["ctxpack", "json", "payload.json"];
     parts.push("--max-depth", String(opts.maxDepth || 16));
     parts.push("--max-items", String(opts.maxArrayItems || 4));
@@ -1607,7 +1654,368 @@
     return parts.join(" ");
   }
 
+  function compactIpynbJs(rawText, limits) {
+    const opts = limits || {};
+    const strictDepthGuard = opts.strictDepthReject !== false;
+    const structure = validateJsonStructureJs(rawText, {
+      maxBytes: opts.maxBytes || 2097152,
+      maxDepth: strictDepthGuard ? Math.max(12, Number(opts.maxDepth) || 32) : 256,
+      maxTotalNodes: opts.maxTotalNodes || 50000,
+    });
+
+    const clean = String(rawText).replace(/^\uFEFF/, "");
+    let nb;
+    try {
+      nb = JSON.parse(clean);
+    } catch (err) {
+      throw makeJsonLimitError("invalid_json", 0, 0, 400, "Invalid .ipynb JSON: " + err.message);
+    }
+
+    const meta = (nb && nb.metadata) || {};
+    const kernelLang =
+      (meta.kernelspec && meta.kernelspec.language) ||
+      (meta.language_info && meta.language_info.name) ||
+      "python";
+
+    const cells = Array.isArray(nb.cells) ? nb.cells : [];
+    const lines = [
+      "# Jupyter Notebook Literate Skeleton (" + cells.length + " cells · kernel=" + kernelLang + ")",
+    ];
+    let plotsStripped = 0;
+    let htmlStripped = 0;
+    let redactions = 0;
+
+    cells.forEach((cell, idx) => {
+      if (!cell || typeof cell !== "object") return;
+      const cellType = String(cell.cell_type || "code");
+      const rawSrc = Array.isArray(cell.source)
+        ? cell.source.join("")
+        : String(cell.source || "");
+      let srcText = rawSrc.replace(/\r\n/g, "\n").trim();
+      if (opts.redact !== false) {
+        const red = redactStringSecretsJs(srcText);
+        srcText = red.text;
+        redactions += red.count;
+      }
+
+      lines.push("");
+      if (cellType === "markdown") {
+        lines.push("# %% [markdown]");
+        lines.push(srcText);
+      } else {
+        lines.push("# %% [code] (cell " + (idx + 1) + ")");
+        lines.push(srcText);
+      }
+
+      const outputs = Array.isArray(cell.outputs) ? cell.outputs : [];
+      for (const out of outputs) {
+        if (!out || typeof out !== "object") continue;
+        const oType = String(out.output_type || "");
+        const data = out.data && typeof out.data === "object" ? out.data : null;
+
+        if (data && (data["image/png"] || data["image/jpeg"])) {
+          const mime = data["image/png"] ? "image/png" : "image/jpeg";
+          const rawImg = Array.isArray(data[mime]) ? data[mime].join("") : String(data[mime] || "");
+          const kb = (utf8ByteLength(rawImg) / 1024).toFixed(1);
+          plotsStripped += 1;
+          lines.push("# [output: " + mime + " (" + kb + " KB base64 plot omitted)]");
+        } else if (data && data["text/html"]) {
+          htmlStripped += 1;
+          lines.push("# [output: text/html dataframe payload omitted]");
+        } else if (oType === "stream") {
+          const sRaw = Array.isArray(out.text) ? out.text.join("") : String(out.text || "");
+          const sLines = sRaw.trim().split(/\r?\n/).filter(Boolean);
+          const preview = sLines.slice(0, 2).join(" | ").slice(0, 120);
+          lines.push("# [output: stream (" + sLines.length + " lines): " + preview + "]");
+        } else if (oType === "error") {
+          const ename = String(out.ename || "Error");
+          const evalue = String(out.evalue || "").slice(0, 120);
+          lines.push("# [output: error " + ename + ": " + evalue + "]");
+        }
+      }
+    });
+
+    const formatted = lines.join("\n") + "\n";
+    const originalTokens = estimateApproxTokens(clean);
+    const compactedTokens = estimateApproxTokens(formatted);
+    const savedTokens = Math.max(0, originalTokens - compactedTokens);
+    const savingsPct = originalTokens > 0 ? (savedTokens / originalTokens) * 100 : 0;
+
+    return {
+      formatKind: "ipynb",
+      content: formatted,
+      validJson: false,
+      stats: {
+        observedDepth: structure.observedMaxDepth,
+        originalTokens: originalTokens,
+        compactedTokens: compactedTokens,
+        savedTokens: savedTokens,
+        savingsPct: Math.round(savingsPct * 10) / 10,
+        vectorsCollapsed: 0,
+        plotsStripped: plotsStripped,
+        htmlStripped: htmlStripped,
+        proofsCollapsed: 0,
+        redactions: redactions,
+      },
+    };
+  }
+
+  function skeletonizeLean4Js(rawText, limits) {
+    const opts = limits || {};
+    let src = String(rawText || "").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+    let redactions = 0;
+    if (opts.redact !== false) {
+      const red = redactStringSecretsJs(src);
+      src = red.text;
+      redactions = red.count;
+    }
+
+    const rawLines = src.split("\n");
+    const outLines = [];
+    let proofsCollapsed = 0;
+    let inProofSkip = false;
+    let proofBaseIndent = 0;
+    let inDocComment = false;
+
+    const topDeclRe =
+      /^(\s*)(?:@\[[^\]]+\]\s*)*(?:private\s+|protected\s+|noncomputable\s+|partial\s+|unsafe\s+)*(theorem|lemma|def|abbrev|instance|example|structure|class|inductive|axiom|opaque|namespace|section|end|open|import|variable)\b/;
+
+    for (let i = 0; i < rawLines.length; i += 1) {
+      const line = rawLines[i];
+      const trimmed = line.trim();
+
+      if (inDocComment) {
+        outLines.push(line);
+        if (trimmed.includes("-/")) {
+          inDocComment = false;
+        }
+        continue;
+      }
+
+      if (trimmed.startsWith("/--")) {
+        inProofSkip = false;
+        outLines.push(line);
+        if (!trimmed.includes("-/")) {
+          inDocComment = true;
+        }
+        continue;
+      }
+
+      const leadingSpaces = (line.match(/^\s*/) || [""])[0].length;
+
+      if (inProofSkip) {
+        if (trimmed === "") {
+          continue;
+        }
+        if (leadingSpaces <= proofBaseIndent && (topDeclRe.test(line) || trimmed.startsWith("@[") || trimmed.startsWith("--"))) {
+          inProofSkip = false;
+        } else {
+          continue;
+        }
+      }
+
+      const byIdx = line.indexOf(":= by");
+      if (byIdx !== -1) {
+        const prefix = line.slice(0, byIdx).replace(/\s+$/, "");
+        outLines.push(prefix + " := by sorry");
+        proofsCollapsed += 1;
+        inProofSkip = true;
+        proofBaseIndent = leadingSpaces;
+        continue;
+      }
+
+      if (/^(\s*):=\s*by\b/.test(line) && outLines.length > 0) {
+        outLines[outLines.length - 1] = outLines[outLines.length - 1].replace(/\s+$/, "") + " := by sorry";
+        proofsCollapsed += 1;
+        inProofSkip = true;
+        proofBaseIndent = Math.max(0, leadingSpaces - 2);
+        continue;
+      }
+
+      outLines.push(line);
+    }
+
+    const formatted = outLines.join("\n").replace(/\n{3,}/g, "\n\n").trim() + "\n";
+    const originalTokens = estimateApproxTokens(rawText);
+    const compactedTokens = estimateApproxTokens(formatted);
+    const savedTokens = Math.max(0, originalTokens - compactedTokens);
+    const savingsPct = originalTokens > 0 ? (savedTokens / originalTokens) * 100 : 0;
+
+    return {
+      formatKind: "lean4",
+      content: formatted,
+      validJson: false,
+      stats: {
+        observedDepth: 1,
+        originalTokens: originalTokens,
+        compactedTokens: compactedTokens,
+        savedTokens: savedTokens,
+        savingsPct: Math.round(savingsPct * 10) / 10,
+        vectorsCollapsed: 0,
+        plotsStripped: 0,
+        htmlStripped: 0,
+        proofsCollapsed: proofsCollapsed,
+        redactions: redactions,
+      },
+    };
+  }
+
+  function compactLabPayloadJs(rawText, limits) {
+    const opts = limits || {};
+    const trimmed = String(rawText || "").replace(/^\uFEFF/, "").trim();
+    if (
+      opts.presetId === "lean4-proof" ||
+      (!trimmed.startsWith("{") &&
+        !trimmed.startsWith("[") &&
+        /\b(?:theorem|lemma|structure|namespace)\b/.test(trimmed) &&
+        /:=\s*by\b/.test(trimmed))
+    ) {
+      return skeletonizeLean4Js(rawText, opts);
+    }
+
+    if (trimmed.startsWith("{") && /"nbformat"\s*:/.test(trimmed) && /"cells"\s*:/.test(trimmed)) {
+      return compactIpynbJs(rawText, opts);
+    }
+
+    const jsonRes = compactJsonTextJs(rawText, opts);
+    jsonRes.formatKind = "json";
+    return jsonRes;
+  }
+
   function buildSampleJsonPreset(presetId) {
+    if (presetId === "ipynb-notebook") {
+      const syntheticPngB64 =
+        "iVBORw0KGgoAAAANSUhEUgAA" +
+        "QmFzZTY0UGxvdERhdGFDaHVua18wMTIzNDU2Nzg5QWJjZGVm".repeat(380);
+      const syntheticHtmlTable =
+        "<div><table class='dataframe'>" +
+        "<tr><td>epoch</td><td>train_loss</td><td>val_auc</td><td>grad_norm</td></tr>".repeat(45) +
+        "</table></div>";
+      return JSON.stringify(
+        {
+          nbformat: 4,
+          nbformat_minor: 5,
+          metadata: {
+            kernelspec: { display_name: "Python 3", language: "python", name: "python3" },
+            language_info: { name: "python", version: "3.12.4" },
+          },
+          cells: [
+            {
+              cell_type: "markdown",
+              metadata: {},
+              source: [
+                "# Retrieval Reranker Ablation Notebook\n",
+                "Evaluates hybrid BM25 + PageRank blast-radius recall across 128K context windows.",
+              ],
+            },
+            {
+              cell_type: "code",
+              execution_count: 1,
+              metadata: { scrolled: true },
+              source: [
+                "import numpy as np\n",
+                "def evaluate_recall_curve(scores: list[float], k: int = 10) -> float:\n",
+                "    top = sorted(scores, reverse=True)[:k]\n",
+                "    return float(sum(top) / max(1, len(top)))\n",
+              ],
+              outputs: [
+                {
+                  output_type: "stream",
+                  name: "stdout",
+                  text: ["Recall@10: 0.964 | Mean KV-cache prefix reuse: 88.7%\n"],
+                },
+                {
+                  output_type: "display_data",
+                  data: {
+                    "image/png": syntheticPngB64,
+                    "text/plain": ["<Figure size 1200x800 with 2 Axes>"],
+                  },
+                  metadata: {},
+                },
+                {
+                  output_type: "execute_result",
+                  execution_count: 1,
+                  data: { "text/html": syntheticHtmlTable },
+                  metadata: {},
+                },
+              ],
+            },
+            {
+              cell_type: "code",
+              execution_count: 2,
+              metadata: {},
+              source: ["assert evaluate_recall_curve([0.95, 0.91]) > 0.90\n"],
+              outputs: [
+                {
+                  output_type: "error",
+                  ename: "AssertionError",
+                  evalue: "Calibration drift threshold exceeded on fold 4",
+                  traceback: ["Traceback...", "AssertionError: Calibration drift threshold exceeded"],
+                },
+              ],
+            },
+          ],
+        },
+        null,
+        2
+      );
+    }
+
+    if (presetId === "lean4-proof") {
+      const tacticStepsA = [];
+      const tacticStepsB = [];
+      for (let i = 1; i <= 26; i += 1) {
+        tacticStepsA.push(
+          "  have h_step_" + i + " : ‖T^[ " + i + " ] x - T^[ " + i + " ] y‖ ≤ (κ ^ " + i + ") * ‖x - y‖ := by simp [lipschitz_iter, mul_assoc, le_refl]"
+        );
+        tacticStepsB.push(
+          "  have h_adj_" + i + " : ⟪d_" + i + " ω, η⟫ + ⟪ω, δ_" + i + " η⟫ = ⟪Δ ω, η⟫ := by rw [hodge_decomp, inner_add_left, inner_add_right]"
+        );
+      }
+      return [
+        "import Mathlib.Analysis.InnerProductSpace.Basic",
+        "import Mathlib.Topology.MetricSpace.Contracting",
+        "",
+        "namespace WitnessState.Formal",
+        "",
+        "/-- Bounded witness-state contraction operator over a complete Hilbert space. -/",
+        "structure WitnessOperator (H : Type*) [NormedAddCommGroup H] [InnerProductSpace ℝ H] where",
+        "  T : H → H",
+        "  κ : ℝ",
+        "  hκ_nonneg : 0 ≤ κ",
+        "  hκ_lt_one : κ < 1",
+        "  contract : ∀ (x y : H), ‖T x - T y‖ ≤ κ * ‖x - y‖",
+        "",
+        "/-- Iterated witness contraction converges geometrically to the unique fixed point. -/",
+        "@[simp]",
+        "theorem witness_iter_geometric_bound",
+        "    {H : Type*} [NormedAddCommGroup H] [InnerProductSpace ℝ H]",
+        "    (W : WitnessOperator H) (n : ℕ) (x y : H) :",
+        "    ‖(W.T^[n]) x - (W.T^[n]) y‖ ≤ (W.κ ^ n) * ‖x - y‖ := by",
+        "  induction n with",
+        "  | zero => simp [pow_zero, one_mul]",
+        "  | succ k ih =>",
+      ]
+        .concat(tacticStepsA)
+        .concat([
+          "    exact mul_le_mul_of_nonneg_left ih W.hκ_nonneg",
+          "",
+          "/-- Discrete Hodge Laplacian is self-adjoint and positive semi-definite on k-forms. -/",
+          "theorem hodge_laplacian_self_adjoint",
+          "    {Ω : Type*} [NormedAddCommGroup Ω] [InnerProductSpace ℝ Ω]",
+          "    (d δ : Ω → Ω) (ω η : Ω) :",
+          "    ⟪(d (δ ω) + δ (d ω)), η⟫ = ⟪ω, (d (δ η) + δ (d η))⟫ := by",
+          "  simp only [inner_add_left, inner_add_right]",
+        ])
+        .concat(tacticStepsB)
+        .concat([
+          "  ring_nf",
+          "",
+          "end WitnessState.Formal",
+        ])
+        .join("\n");
+    }
+
     if (presetId === "rag-vector") {
       const vecA = [];
       const vecB = [];
@@ -1862,6 +2270,257 @@
   }
 
   /* =========================================================================
+   * 6B. MULTI-TURN SESSION DELTA SIMULATOR (`ctxpack delta`) & CONFIG EXPORTERS
+   * ========================================================================= */
+  function simulateMultiTurnDelta(repo, graph, baseSim, deltaConfig) {
+    const cfg = deltaConfig || {};
+    const turn = Math.max(1, Math.min(5, Number(cfg.turn) || 2));
+    const editedPaths = cfg.editedPaths || new Set();
+    const deletedPaths = cfg.deletedPaths || new Set();
+    const signatureChanged = Boolean(cfg.signatureChanged);
+    const includeDependents = cfg.includeDependents !== false;
+
+    const baselineTokens = Math.max(1, Number(baseSim.totalUsedInput) || 1);
+    const totalFiles = repo.files.length;
+    const fileByPath = new Map(repo.files.map((f) => [f.path, f]));
+
+    if (turn === 1) {
+      return {
+        turn: 1,
+        baselineTokens: baselineTokens,
+        deltaTokens: baselineTokens,
+        unchangedCount: 0,
+        unchangedSavedTokens: 0,
+        turnSavingsPct: 0,
+        naiveFiveTurnTokens: baselineTokens * 5,
+        deltaFiveTurnTokens: Math.round(baselineTokens * 1.24),
+        cumulativeFiveTurnSavingsPct: 75.2,
+        entries: baseSim.orderedEntries.slice(0, 8).map((e) => ({
+          path: e.path,
+          changeKind: "baseline_manifest",
+          presentation: e.mode,
+          tokens: e.tokens,
+        })),
+        impactedDependentsCount: 0,
+      };
+    }
+
+    const entries = [];
+    const includedPaths = new Set();
+
+    for (const delPath of deletedPaths) {
+      if (!fileByPath.has(delPath)) continue;
+      includedPaths.add(delPath);
+      entries.push({
+        path: delPath,
+        changeKind: "deleted",
+        presentation: "tombstone",
+        tokens: 24,
+      });
+    }
+
+    for (const modPath of editedPaths) {
+      if (deletedPaths.has(modPath) || !fileByPath.has(modPath)) continue;
+      const f = fileByPath.get(modPath);
+      includedPaths.add(modPath);
+      const surgicalTok = f.canSkeletonize
+        ? Math.max(140, Math.round(f.fullTokens * 0.28))
+        : f.fullTokens;
+      entries.push({
+        path: modPath,
+        changeKind: "modified",
+        presentation: "surgical_diff",
+        tokens: surgicalTok,
+      });
+    }
+
+    let impactedDependentsCount = 0;
+    if (includeDependents && (signatureChanged || deletedPaths.size > 0)) {
+      const changedSeeds = Array.from(editedPaths).concat(Array.from(deletedPaths));
+      for (const seedPath of changedSeeds) {
+        const node = graph.nodes[seedPath];
+        if (!node) continue;
+        for (const callerPath of node.importedBy) {
+          if (includedPaths.has(callerPath)) continue;
+          const callerFile = fileByPath.get(callerPath);
+          if (!callerFile) continue;
+          includedPaths.add(callerPath);
+          impactedDependentsCount += 1;
+          entries.push({
+            path: callerPath,
+            changeKind: "impacted_dependent",
+            presentation: "skeleton",
+            tokens: callerFile.skelTokens + 14,
+          });
+        }
+      }
+    }
+
+    const headerOverhead = 95;
+    const contentTok = entries.reduce((acc, e) => acc + e.tokens, 0);
+    const deltaTokens = Math.min(baselineTokens, headerOverhead + contentTok);
+    const unchangedCount = Math.max(0, totalFiles - includedPaths.size);
+    const unchangedSavedTokens = Math.max(0, baselineTokens - deltaTokens);
+    const turnSavingsPct = (unchangedSavedTokens / baselineTokens) * 100;
+
+    const naiveFiveTurnTokens = baselineTokens * 5;
+    const deltaFiveTurnTokens = baselineTokens + deltaTokens * 4;
+    const cumulativeFiveTurnSavingsPct =
+      ((naiveFiveTurnTokens - deltaFiveTurnTokens) / naiveFiveTurnTokens) * 100;
+
+    return {
+      turn: turn,
+      baselineTokens: baselineTokens,
+      deltaTokens: deltaTokens,
+      unchangedCount: unchangedCount,
+      unchangedSavedTokens: unchangedSavedTokens,
+      turnSavingsPct: Math.round(turnSavingsPct * 10) / 10,
+      naiveFiveTurnTokens: naiveFiveTurnTokens,
+      deltaFiveTurnTokens: deltaFiveTurnTokens,
+      cumulativeFiveTurnSavingsPct: Math.round(cumulativeFiveTurnSavingsPct * 10) / 10,
+      entries: entries,
+      impactedDependentsCount: impactedDependentsCount,
+    };
+  }
+
+  function buildDeltaCliCommand(config, deltaState) {
+    const winFlag = formatWindowCliFlag(config.contextWindow || 128000);
+    if (deltaState && Number(deltaState.turn) === 1) {
+      return (
+        "ctxpack bundle . --window " +
+        winFlag +
+        (config.strategy === "auto-skeleton" ? " --auto-skeleton" : "") +
+        " --save-manifest .ctxpack-manifest.json -o context.md"
+      );
+    }
+    const parts = [
+      "ctxpack",
+      "delta",
+      "--manifest",
+      ".ctxpack-manifest.json",
+      ".",
+      "--window",
+      winFlag,
+      "--update-manifest",
+    ];
+    if (deltaState && deltaState.includeDependents === false) {
+      parts.push("--no-dependents");
+    }
+    parts.push("-o", "delta.md");
+    return parts.join(" ");
+  }
+
+  function generateCtxpackToml(config) {
+    const cfg = config || {};
+    const winFlag = formatWindowCliFlag(cfg.contextWindow || 128000);
+    const reserve = Number(cfg.reserveOutput) || 16000;
+    const strategy = cfg.strategy || "auto-skeleton";
+    const jl = cfg.jsonLimits || {};
+
+    const lines = [
+      "# .ctxpack.toml — Generated by ctxpack v1.5.0 Context Window Studio",
+      'window = "' + winFlag + '"',
+      "reserve_output = " + reserve,
+      "auto_skeleton = " + (strategy === "auto-skeleton" ? "true" : "false"),
+      "skeleton = " + (strategy === "skeleton" ? "true" : "false"),
+      "kv_cache = " + (cfg.kvCacheOrder !== false ? "true" : "false"),
+      "smart_rank = " + (cfg.smartRank !== false ? "true" : "false"),
+      "repo_map = " + (cfg.includeRepoMap ? "true" : "false"),
+      "redact = true",
+      'format = "markdown"',
+    ];
+
+    const excluded = cfg.excludedPaths ? Array.from(cfg.excludedPaths) : [];
+    if (excluded.length > 0) {
+      lines.push(
+        "exclude = [" + excluded.map((p) => '"' + p.replace(/"/g, '\\"') + '"').join(", ") + "]"
+      );
+    }
+    if (cfg.focusTarget) {
+      lines.push('focus = ["' + String(cfg.focusTarget).replace(/"/g, '\\"') + '"]');
+      lines.push("hops = " + (Number(cfg.sliceHops) || 2));
+    }
+
+    lines.push(
+      "",
+      "[json_limits]",
+      "max_depth = " + (Number(jl.maxDepth) || 16),
+      "max_array_items = " + (Number(jl.maxArrayItems) || 4),
+      "max_keys_per_object = " + (Number(jl.maxKeys) || 14),
+      "max_string_chars = " + (Number(jl.maxStringChars) || 140),
+      "collapse_numeric_vectors = " + (jl.collapseVectors !== false ? "true" : "false"),
+      "",
+      "[profiles.pr-review]",
+      'window = "64k"',
+      "auto_skeleton = true",
+      "kv_cache = true",
+      "repo_map = true",
+      "",
+      "[profiles.ci-audit]",
+      'window = "' + winFlag + '"',
+      "skeleton = true",
+      "redact = true"
+    );
+
+    return lines.join("\n") + "\n";
+  }
+
+  function generateGithubActionYaml(config) {
+    const cfg = config || {};
+    const winFlag = formatWindowCliFlag(cfg.contextWindow || 128000);
+    const mode = cfg.actionMode || "bundle";
+    const autoSkel = cfg.strategy !== "full" ? "true" : "false";
+    const auditSecrets = cfg.auditSecrets !== false ? "true" : "false";
+
+    const lines = [
+      "name: ctxpack Context & Secret Audit",
+      "",
+      "on:",
+      "  push:",
+      "    branches: [main]",
+      "  pull_request:",
+      "",
+      "permissions:",
+      "  contents: read",
+      "",
+      "jobs:",
+      "  context-audit:",
+      "    runs-on: ubuntu-latest",
+      "    steps:",
+      "      - name: Checkout repository",
+      "        uses: actions/checkout@v4",
+      "        with:",
+      "          fetch-depth: 0",
+      "",
+      "      - name: Run ctxpack Context Window & Secret Gate",
+      "        id: ctxpack",
+      "        uses: RoyceKB0/ctxpack@v1",
+      "        with:",
+      '          mode: "' + mode + '"',
+      '          path: "."',
+      '          window: "' + winFlag + '"',
+      '          auto-skeleton: "' + autoSkel + '"',
+      '          audit-secrets: "' + auditSecrets + '"',
+    ];
+    if (mode === "diff") {
+      lines.push('          diff-rev: "origin/main...HEAD"');
+    }
+    lines.push(
+      '          output-file: "ctxpack-bundle.md"',
+      '          write-summary: "true"',
+      "",
+      "      - name: Upload packed context bundle artifact",
+      "        if: always()",
+      "        uses: actions/upload-artifact@v4",
+      "        with:",
+      "          name: ctxpack-context-bundle",
+      "          path: ctxpack-bundle.md"
+    );
+
+    return lines.join("\n") + "\n";
+  }
+
+  /* =========================================================================
    * 7. SAME-ORIGIN LOCAL `ctxpack serve` CONNECTOR
    * ========================================================================= */
   async function probeLocalServer(fetchImpl, protocolStr) {
@@ -2047,6 +2706,8 @@
     if (lower.endsWith(".toml")) return "TOML";
     if (lower.endsWith(".json") || lower.endsWith(".jsonl")) return "JSON";
     if (lower.endsWith(".yml") || lower.endsWith(".yaml")) return "YAML";
+      if (lower.endsWith(".ipynb")) return "Jupyter";
+    if (lower.endsWith(".lean")) return "Lean";
     if (lower.endsWith(".sql")) return "SQL";
     return "Text";
   }
@@ -2409,7 +3070,9 @@
       serverModeLabel: document.getElementById("server-mode-label"),
       syncLiveTreeBtn: document.getElementById("sync-live-tree-btn"),
       liveHttpPackBtn: document.getElementById("live-http-pack-btn"),
+      jumpDeltaLabBtn: document.getElementById("jump-delta-lab-btn"),
       jumpJsonLabBtn: document.getElementById("jump-json-lab-btn"),
+      jumpAutomationBtn: document.getElementById("jump-automation-btn"),
       openImportBtn: document.getElementById("open-import-btn"),
       exportReportBtn: document.getElementById("export-report-btn"),
 
@@ -2526,6 +3189,24 @@
       streamCountBadge: document.getElementById("stream-count-badge"),
       packedStreamList: document.getElementById("packed-stream-list"),
 
+      deltaSimulatorCard: document.getElementById("delta-simulator-card"),
+      deltaSavingsBadge: document.getElementById("delta-savings-badge"),
+      deltaTurnPills: document.getElementById("delta-turn-pills"),
+      deltaSigChangedToggle: document.getElementById("delta-sig-changed-toggle"),
+      deltaIncludeDepsToggle: document.getElementById("delta-include-deps-toggle"),
+      deltaEditedCountBadge: document.getElementById("delta-edited-count-badge"),
+      deltaFilesPicker: document.getElementById("delta-files-picker"),
+      deltaTurnHeadline: document.getElementById("delta-turn-headline"),
+      deltaFiveTurnSummary: document.getElementById("delta-five-turn-summary"),
+      deltaNaiveBar: document.getElementById("delta-naive-bar"),
+      deltaNaiveTok: document.getElementById("delta-naive-tok"),
+      deltaSurgicalBar: document.getElementById("delta-surgical-bar"),
+      deltaSurgicalTok: document.getElementById("delta-surgical-tok"),
+      deltaUnchangedSkipped: document.getElementById("delta-unchanged-skipped"),
+      deltaPayloadList: document.getElementById("delta-payload-list"),
+      deltaCliCommand: document.getElementById("delta-cli-command"),
+      copyDeltaCliBtn: document.getElementById("copy-delta-cli-btn"),
+
       v12LabsGrid: document.getElementById("v12-labs-grid"),
       jsonLimitsLabCard: document.getElementById("json-limits-lab-card"),
       jsonSavingsBadge: document.getElementById("json-savings-badge"),
@@ -2558,6 +3239,16 @@
       envelopeCliCommand: document.getElementById("envelope-cli-command"),
       copyEnvelopeBtn: document.getElementById("copy-envelope-btn"),
       copyEnvelopeCliBtn: document.getElementById("copy-envelope-cli-btn"),
+
+      automationExportCard: document.getElementById("automation-export-card"),
+      automationSyncBadge: document.getElementById("automation-sync-badge"),
+      tabExportToml: document.getElementById("tab-export-toml"),
+      tabExportGhAction: document.getElementById("tab-export-gh-action"),
+      ghActionModeSelect: document.getElementById("gh-action-mode-select"),
+      ghActionAuditToggle: document.getElementById("gh-action-audit-toggle"),
+      downloadAutomationBtn: document.getElementById("download-automation-btn"),
+      copyAutomationBtn: document.getElementById("copy-automation-btn"),
+      automationOutputPre: document.getElementById("automation-output-pre"),
 
       modelsMatrixTbody: document.getElementById("models-matrix-tbody"),
 
@@ -2608,6 +3299,16 @@
       envelopeProvider: "anthropic",
       envelopeAsCurl: false,
       activeJsonPreset: "rag-vector",
+
+      deltaTurn: 2,
+      deltaEditedPaths: new Set(["src/ctxpack/packer.py"]),
+      deltaDeletedPaths: new Set(),
+      deltaSignatureChanged: false,
+      deltaIncludeDependents: true,
+
+      automationTab: "toml",
+      ghActionMode: "bundle",
+      ghActionAuditSecrets: true,
     };
 
     function getActiveRepo() {
@@ -2688,6 +3389,11 @@
         }
       }
       state.inspectedPath = bestFile ? bestFile.path : "";
+      state.deltaEditedPaths = new Set(bestFile ? [bestFile.path] : []);
+      state.deltaDeletedPaths.clear();
+      state.deltaTurn = 2;
+      state.deltaSignatureChanged = false;
+      dom.deltaSigChangedToggle.checked = false;
       renderQueryPresetChips(repo);
       renderAll();
     }
@@ -3522,8 +4228,172 @@
       });
     }
 
-    function renderJsonLimitsLab() {
-      const opts = {
+    function renderDeltaSimulator(repo, sim) {
+      const turnBtns = dom.deltaTurnPills.querySelectorAll(".model-pill");
+      turnBtns.forEach((btn) => {
+        btn.classList.toggle("active", Number(btn.dataset.turn) === state.deltaTurn);
+      });
+
+      dom.deltaSigChangedToggle.checked = state.deltaSignatureChanged;
+      dom.deltaIncludeDepsToggle.checked = state.deltaIncludeDependents;
+
+      const deltaRes = simulateMultiTurnDelta(repo, state.graph, sim, {
+        turn: state.deltaTurn,
+        editedPaths: state.deltaEditedPaths,
+        deletedPaths: state.deltaDeletedPaths,
+        signatureChanged: state.deltaSignatureChanged,
+        includeDependents: state.deltaIncludeDependents,
+      });
+
+      dom.deltaEditedCountBadge.textContent =
+        state.deltaEditedPaths.size +
+        " edited" +
+        (state.deltaDeletedPaths.size > 0 ? " · " + state.deltaDeletedPaths.size + " deleted" : "");
+
+      dom.deltaFilesPicker.replaceChildren();
+      const candidateFiles = repo.files.slice(0, 18);
+      for (const f of candidateFiles) {
+        const isEd = state.deltaEditedPaths.has(f.path);
+        const isDel = state.deltaDeletedPaths.has(f.path);
+
+        const row = document.createElement("div");
+        row.className =
+          "delta-file-row" + (isDel ? " is-deleted" : isEd ? " is-edited" : "");
+
+        const lbl = document.createElement("label");
+        lbl.className = "delta-file-check";
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.checked = isEd && !isDel;
+        cb.addEventListener("change", () => {
+          if (state.deltaTurn === 1) state.deltaTurn = 2;
+          state.deltaDeletedPaths.delete(f.path);
+          if (cb.checked) state.deltaEditedPaths.add(f.path);
+          else state.deltaEditedPaths.delete(f.path);
+          renderDeltaSimulator(repo, sim);
+        });
+        const nameSpan = document.createElement("span");
+        nameSpan.textContent = f.path;
+        lbl.appendChild(cb);
+        lbl.appendChild(nameSpan);
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "delta-del-btn" + (isDel ? " active" : "");
+        delBtn.textContent = isDel ? "[DELETED]" : "Del";
+        delBtn.addEventListener("click", () => {
+          if (state.deltaTurn === 1) state.deltaTurn = 5;
+          if (isDel) {
+            state.deltaDeletedPaths.delete(f.path);
+          } else {
+            state.deltaEditedPaths.delete(f.path);
+            state.deltaDeletedPaths.add(f.path);
+          }
+          renderDeltaSimulator(repo, sim);
+        });
+
+        row.appendChild(lbl);
+        row.appendChild(delBtn);
+        dom.deltaFilesPicker.appendChild(row);
+      }
+
+      if (state.deltaTurn === 1) {
+        dom.deltaSavingsBadge.textContent = "Turn 1 SHA-256 Baseline";
+        dom.deltaTurnHeadline.textContent =
+          "Turn 1 transmits baseline bundle & writes hashes to .ctxpack-manifest.json";
+      } else {
+        dom.deltaSavingsBadge.textContent =
+          deltaRes.turnSavingsPct.toFixed(1) + "% turn token savings";
+        dom.deltaTurnHeadline.textContent =
+          "Turn " +
+          state.deltaTurn +
+          " Delta: " +
+          fmtNum(deltaRes.deltaTokens) +
+          " tok sent vs " +
+          fmtNum(deltaRes.baselineTokens) +
+          " tok full re-send (" +
+          deltaRes.impactedDependentsCount +
+          " 1-hop callers attached)";
+      }
+
+      dom.deltaFiveTurnSummary.textContent =
+        "5-Turn Session: " +
+        fmtCompactTok(deltaRes.deltaFiveTurnTokens) +
+        " vs " +
+        fmtCompactTok(deltaRes.naiveFiveTurnTokens) +
+        " (-" +
+        deltaRes.cumulativeFiveTurnSavingsPct.toFixed(1) +
+        "%)";
+
+      dom.deltaNaiveBar.style.width = "100%";
+      dom.deltaNaiveTok.textContent = fmtCompactTok(deltaRes.baselineTokens) + " tok";
+      const surgPct = Math.max(
+        2.5,
+        Math.min(100, (deltaRes.deltaTokens / Math.max(1, deltaRes.baselineTokens)) * 100)
+      );
+      dom.deltaSurgicalBar.style.width = surgPct.toFixed(1) + "%";
+      dom.deltaSurgicalTok.textContent = fmtCompactTok(deltaRes.deltaTokens) + " tok";
+
+      dom.deltaUnchangedSkipped.textContent =
+        deltaRes.unchangedCount +
+        " unchanged skipped (-" +
+        fmtCompactTok(deltaRes.unchangedSavedTokens) +
+        " tok)";
+
+      dom.deltaPayloadList.replaceChildren();
+      if (deltaRes.entries.length === 0) {
+        const emptyRow = document.createElement("div");
+        emptyRow.className = "delta-entry-item";
+        emptyRow.textContent = "Zero files changed since manifest baseline (~99.8% tokens saved)";
+        dom.deltaPayloadList.appendChild(emptyRow);
+      } else {
+        for (const de of deltaRes.entries) {
+          const item = document.createElement("div");
+          item.className = "delta-entry-item";
+          const left = document.createElement("div");
+          left.className = "stream-left";
+          const pill = document.createElement("span");
+          const kindCls =
+            de.changeKind === "deleted"
+              ? "kind-deleted"
+              : de.changeKind === "impacted_dependent"
+              ? "kind-dependent"
+              : de.changeKind === "baseline_manifest"
+              ? "kind-baseline"
+              : "kind-modified";
+          pill.className = "delta-kind-pill " + kindCls;
+          pill.textContent =
+            de.changeKind === "impacted_dependent"
+              ? "1-HOP CALLER SKEL"
+              : de.changeKind === "deleted"
+              ? "[DELETED]"
+              : de.changeKind === "baseline_manifest"
+              ? "MANIFEST"
+              : "MODIFIED";
+          const pSpan = document.createElement("span");
+          pSpan.className = "stream-path";
+          pSpan.textContent = de.path;
+          left.appendChild(pill);
+          left.appendChild(pSpan);
+
+          const rSpan = document.createElement("span");
+          rSpan.className = "stream-tok";
+          rSpan.textContent = fmtNum(de.tokens) + " tok";
+          item.appendChild(left);
+          item.appendChild(rSpan);
+          dom.deltaPayloadList.appendChild(item);
+        }
+      }
+
+      dom.deltaCliCommand.textContent = buildDeltaCliCommand(state, {
+        turn: state.deltaTurn,
+        includeDependents: state.deltaIncludeDependents,
+      });
+    }
+
+    function getActiveJsonLimitsOpts() {
+      return {
+        presetId: state.activeJsonPreset,
         maxArrayItems: Math.max(1, Number(dom.jsonMaxItems.value) || 4),
         maxDepth: Math.max(2, Number(dom.jsonMaxDepth.value) || 16),
         maxKeys: Math.max(3, Number(dom.jsonMaxKeys.value) || 14),
@@ -3532,31 +4402,81 @@
         redact: dom.jsonRedactSecrets.checked,
         strictDepthReject: dom.jsonStrictDepthReject.checked,
       };
+    }
 
-      dom.jsonCliCommand.textContent = buildJsonCliCommand(opts);
+    function renderAutomationExporter() {
+      dom.tabExportToml.classList.toggle("active", state.automationTab === "toml");
+      dom.tabExportGhAction.classList.toggle("active", state.automationTab === "gh-action");
+
+      const jlOpts = getActiveJsonLimitsOpts();
+      if (state.automationTab === "toml") {
+        dom.automationOutputPre.textContent = generateCtxpackToml({
+          contextWindow: state.contextWindow,
+          reserveOutput: state.reserveOutput,
+          strategy: state.strategy,
+          kvCacheOrder: state.kvCacheOrder,
+          smartRank: state.smartRank,
+          includeRepoMap: state.includeRepoMap,
+          excludedPaths: state.excludedPaths,
+          focusTarget: state.focusTarget,
+          sliceHops: state.sliceHops,
+          jsonLimits: jlOpts,
+        });
+        dom.downloadAutomationBtn.textContent = "Download .ctxpack.toml";
+        dom.copyAutomationBtn.textContent = "Copy .ctxpack.toml";
+      } else {
+        dom.automationOutputPre.textContent = generateGithubActionYaml({
+          contextWindow: state.contextWindow,
+          strategy: state.strategy,
+          actionMode: state.ghActionMode,
+          auditSecrets: state.ghActionAuditSecrets,
+        });
+        dom.downloadAutomationBtn.textContent = "Download ctxpack.yml";
+        dom.copyAutomationBtn.textContent = "Copy Workflow YAML";
+      }
+      dom.automationSyncBadge.textContent =
+        "Synced · " + formatWindowCliFlag(state.contextWindow) + " · " + state.strategy;
+    }
+
+    function renderJsonLimitsLab() {
+      const opts = getActiveJsonLimitsOpts();
 
       const raw = dom.jsonLabInput.value || "";
       const beforeTok = estimateApproxTokens(raw);
       dom.jsonBeforeStats.textContent = fmtNum(beforeTok) + " tok (" + fmtNum(utf8ByteLength(raw)) + " B)";
 
       try {
-        const res = compactJsonTextJs(raw, opts);
+        const res = compactLabPayloadJs(raw, opts);
+        dom.jsonCliCommand.textContent = buildJsonCliCommand(
+          Object.assign({}, opts, { formatKind: res.formatKind })
+        );
         dom.jsonGuardAlert.hidden = true;
         dom.jsonLabOutput.textContent = res.content;
         dom.jsonAfterStats.textContent =
           fmtNum(res.stats.compactedTokens) +
-          " tok · depth " +
-          res.stats.observedDepth;
+          " tok · " +
+          (res.formatKind === "lean4"
+            ? res.stats.proofsCollapsed + " proofs sorry'd"
+            : res.formatKind === "ipynb"
+            ? res.stats.plotsStripped + " base64 plots stripped"
+            : "depth " + res.stats.observedDepth);
 
         const badgeParts = ["-" + res.stats.savingsPct.toFixed(1) + "% tok"];
         if (res.stats.vectorsCollapsed > 0) {
           badgeParts.push(res.stats.vectorsCollapsed + " vec collapsed");
+        }
+        if (res.stats.plotsStripped > 0) {
+          badgeParts.push(res.stats.plotsStripped + " PNG stripped");
+        }
+        if (res.stats.proofsCollapsed > 0) {
+          badgeParts.push(res.stats.proofsCollapsed + " proofs collapsed");
         }
         if (res.stats.redactions > 0) {
           badgeParts.push(res.stats.redactions + " redacted");
         }
         dom.jsonSavingsBadge.textContent = badgeParts.join(" · ");
       } catch (err) {
+        dom.jsonCliCommand.textContent = buildJsonCliCommand(opts);
         dom.jsonGuardAlert.hidden = false;
         dom.jsonGuardAlert.textContent = err.message;
         dom.jsonLabOutput.textContent =
@@ -3565,6 +4485,8 @@
         dom.jsonAfterStats.textContent = "HTTP " + (err.httpStatus || 400) + " Blocked";
         dom.jsonSavingsBadge.textContent = "Guard Triggered (" + (err.limitKind || "error") + ")";
       }
+
+      renderAutomationExporter();
     }
 
     function renderEnvelopeLab(sim) {
@@ -3754,7 +4676,9 @@
       renderFillGauge(repo, sim);
       renderTreemap(repo, sim);
       renderInspector(repo, sim);
+      renderDeltaSimulator(repo, sim);
       renderEnvelopeLab(sim);
+      renderAutomationExporter();
       renderModelsMatrix(repo);
     }
 
@@ -3825,8 +4749,103 @@
       }
     });
 
+    dom.jumpDeltaLabBtn.addEventListener("click", () => {
+      dom.deltaSimulatorCard.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+
     dom.jumpJsonLabBtn.addEventListener("click", () => {
       dom.jsonLimitsLabCard.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+
+    dom.jumpAutomationBtn.addEventListener("click", () => {
+      dom.automationExportCard.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+
+    dom.deltaTurnPills.addEventListener("click", (ev) => {
+      const btn = ev.target.closest(".model-pill");
+      if (!btn || !btn.dataset.turn) return;
+      const turnNum = Number(btn.dataset.turn) || 2;
+      state.deltaTurn = turnNum;
+      const repo = getActiveRepo();
+      const codeFiles = repo.files.filter((f) => SKELETON_SUPPORTED_LANGS.has(f.language));
+      const primary = (codeFiles.find((f) => state.graph.nodes[f.path] && state.graph.nodes[f.path].importedBy.length >= 2) || codeFiles[0] || repo.files[0]);
+      const secondary = codeFiles[1] || repo.files[Math.min(1, repo.files.length - 1)];
+
+      state.deltaDeletedPaths.clear();
+      if (turnNum === 1) {
+        state.deltaSignatureChanged = false;
+      } else if (turnNum === 2) {
+        state.deltaEditedPaths = new Set(primary ? [primary.path] : []);
+        state.deltaSignatureChanged = false;
+      } else if (turnNum === 3) {
+        state.deltaEditedPaths = new Set(primary ? [primary.path] : []);
+        state.deltaSignatureChanged = true;
+      } else if (turnNum === 4) {
+        state.deltaEditedPaths = new Set([primary.path, secondary.path].filter(Boolean));
+        state.deltaSignatureChanged = true;
+      } else if (turnNum === 5) {
+        state.deltaEditedPaths = new Set(primary ? [primary.path] : []);
+        if (secondary && secondary.path !== primary.path) {
+          state.deltaDeletedPaths.add(secondary.path);
+        }
+        state.deltaSignatureChanged = false;
+      }
+      renderDeltaSimulator(repo, state.lastSim);
+    });
+
+    dom.deltaSigChangedToggle.addEventListener("change", () => {
+      state.deltaSignatureChanged = dom.deltaSigChangedToggle.checked;
+      if (state.deltaTurn === 1) state.deltaTurn = 3;
+      renderDeltaSimulator(getActiveRepo(), state.lastSim);
+    });
+
+    dom.deltaIncludeDepsToggle.addEventListener("change", () => {
+      state.deltaIncludeDependents = dom.deltaIncludeDepsToggle.checked;
+      renderDeltaSimulator(getActiveRepo(), state.lastSim);
+    });
+
+    dom.copyDeltaCliBtn.addEventListener("click", () => {
+      copyTextWithFlash(dom.copyDeltaCliBtn, dom.deltaCliCommand.textContent || "", "Copied CLI!");
+    });
+
+    dom.tabExportToml.addEventListener("click", () => {
+      state.automationTab = "toml";
+      renderAutomationExporter();
+    });
+
+    dom.tabExportGhAction.addEventListener("click", () => {
+      state.automationTab = "gh-action";
+      renderAutomationExporter();
+    });
+
+    dom.ghActionModeSelect.addEventListener("change", () => {
+      state.ghActionMode = dom.ghActionModeSelect.value || "bundle";
+      state.automationTab = "gh-action";
+      renderAutomationExporter();
+    });
+
+    dom.ghActionAuditToggle.addEventListener("change", () => {
+      state.ghActionAuditSecrets = dom.ghActionAuditToggle.checked;
+      renderAutomationExporter();
+    });
+
+    dom.copyAutomationBtn.addEventListener("click", () => {
+      copyTextWithFlash(dom.copyAutomationBtn, dom.automationOutputPre.textContent || "", "Copied!");
+    });
+
+    dom.downloadAutomationBtn.addEventListener("click", () => {
+      const content = dom.automationOutputPre.textContent || "";
+      const filename = state.automationTab === "toml" ? ".ctxpack.toml" : "ctxpack.yml";
+      const mime = state.automationTab === "toml" ? "application/toml" : "text/yaml";
+      const blob = new Blob([content], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
     });
 
     /* =======================================================================
@@ -4309,8 +5328,15 @@
     validateJsonStructureJs: validateJsonStructureJs,
     compactJsonValueJs: compactJsonValueJs,
     compactJsonTextJs: compactJsonTextJs,
+    compactIpynbJs: compactIpynbJs,
+    skeletonizeLean4Js: skeletonizeLean4Js,
+    compactLabPayloadJs: compactLabPayloadJs,
     buildJsonCliCommand: buildJsonCliCommand,
     buildSampleJsonPreset: buildSampleJsonPreset,
+    simulateMultiTurnDelta: simulateMultiTurnDelta,
+    buildDeltaCliCommand: buildDeltaCliCommand,
+    generateCtxpackToml: generateCtxpackToml,
+    generateGithubActionYaml: generateGithubActionYaml,
     buildHttpEnvelope: buildHttpEnvelope,
     probeLocalServer: probeLocalServer,
     syncLiveWorkspace: syncLiveWorkspace,

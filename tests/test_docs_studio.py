@@ -1,4 +1,4 @@
-"""Verification tests for the v1.2.0 interactive GitHub Pages Context Window Studio (`docs/`)."""
+"""Verification tests for the v1.5.0 interactive GitHub Pages Context Window Studio (`docs/`)."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 from ctxpack.cli import main as cli_main
+from ctxpack.config import load_config_from_text
 from ctxpack.redactor import audit_files_for_secrets
 from ctxpack.scanner import scan_repository
 
@@ -39,6 +40,7 @@ class _StudioHtmlInspector(HTMLParser):
         self.data_strategies: set[str] = set()
         self.data_json_presets: set[str] = set()
         self.data_providers: set[str] = set()
+        self.data_turns: set[str] = set()
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attr_map = {k.lower(): (v or "") for k, v in attrs}
@@ -68,6 +70,8 @@ class _StudioHtmlInspector(HTMLParser):
             self.data_json_presets.add(attr_map["data-json-preset"])
         if "data-provider" in attr_map:
             self.data_providers.add(attr_map["data-provider"])
+        if "data-turn" in attr_map:
+            self.data_turns.add(attr_map["data-turn"])
 
 
 class TestDocsStudioStaticIntegrity(unittest.TestCase):
@@ -85,7 +89,11 @@ class TestDocsStudioStaticIntegrity(unittest.TestCase):
     def test_studio_files_exist_and_non_empty(self) -> None:
         for path in (INDEX_HTML, STYLES_CSS, APP_JS):
             self.assertTrue(path.is_file(), f"Missing required studio asset: {path}")
-            self.assertGreater(path.stat().st_size, 2000, f"Unexpectedly small studio file: {path}")
+            self.assertGreater(path.stat().st_size, 2500, f"Unexpectedly small studio file: {path}")
+
+    def test_version_1_5_0_displayed_in_studio_header_and_footer(self) -> None:
+        self.assertIn("v1.5.0", self.html_text)
+        self.assertIn("RoyceKB0/ctxpack@v1", self.html_text)
 
     def test_strict_same_origin_content_security_policy_enforced(self) -> None:
         csp_values = [
@@ -169,7 +177,7 @@ class TestDocsStudioStaticIntegrity(unittest.TestCase):
         )
         self.assertGreaterEqual(
             len(referenced_ids),
-            75,
+            100,
             "Expected comprehensive DOM bindings via getElementById in docs/app.js",
         )
         html_ids = set(self.inspector.ids)
@@ -205,7 +213,7 @@ class TestDocsStudioStaticIntegrity(unittest.TestCase):
         self.assertEqual(res_slider.get("type"), "range")
         self.assertGreaterEqual(int(res_slider.get("max", "0")), 64000)
 
-    def test_model_repo_strategy_json_and_envelope_presets_present(self) -> None:
+    def test_model_repo_strategy_compactor_turn_and_envelope_presets_present(self) -> None:
         expected_models = {"local-32k", "gpt4o-128k", "claude-200k", "gemini-1m", "gemini-2m"}
         self.assertTrue(expected_models.issubset(self.inspector.data_models))
 
@@ -215,23 +223,38 @@ class TestDocsStudioStaticIntegrity(unittest.TestCase):
         self.assertEqual(self.inspector.data_strategies, {"auto-skeleton", "full", "skeleton"})
         self.assertEqual(
             self.inspector.data_json_presets,
-            {"rag-vector", "api-array", "openapi-wide", "depth-bomb"},
+            {
+                "rag-vector",
+                "ipynb-notebook",
+                "lean4-proof",
+                "api-array",
+                "openapi-wide",
+                "depth-bomb",
+            },
         )
         self.assertEqual(self.inspector.data_providers, {"anthropic", "openai", "gemini"})
+        self.assertEqual(self.inspector.data_turns, {"1", "2", "3", "4", "5"})
 
     def test_five_context_window_fill_segments_present(self) -> None:
         html_ids = set(self.inspector.ids)
         for seg_id in ("seg-prefix", "seg-full", "seg-skeleton", "seg-reserve", "seg-slack"):
             self.assertIn(seg_id, html_ids)
 
-    def test_live_server_connector_json_lab_query_and_envelope_dom_controls_present(self) -> None:
+    def test_v12_and_v15_workbench_dom_controls_present(self) -> None:
         html_ids = set(self.inspector.ids)
-        required_v12_ids = {
+        required_ids = {
             "server-mode-pill",
             "sync-live-tree-btn",
             "live-http-pack-btn",
             "bm25-query-input",
             "bm25-query-stats",
+            "delta-simulator-card",
+            "delta-turn-pills",
+            "delta-sig-changed-toggle",
+            "delta-include-deps-toggle",
+            "delta-files-picker",
+            "delta-payload-list",
+            "delta-cli-command",
             "json-limits-lab-card",
             "json-max-items",
             "json-max-depth",
@@ -242,8 +265,14 @@ class TestDocsStudioStaticIntegrity(unittest.TestCase):
             "json-lab-output",
             "envelope-lab-card",
             "envelope-output-pre",
+            "automation-export-card",
+            "tab-export-toml",
+            "tab-export-gh-action",
+            "gh-action-mode-select",
+            "gh-action-audit-toggle",
+            "automation-output-pre",
         }
-        self.assertTrue(required_v12_ids.issubset(html_ids))
+        self.assertTrue(required_ids.issubset(html_ids))
 
     def test_default_canonical_cli_command_rendered_in_html(self) -> None:
         self.assertIn(
@@ -260,6 +289,13 @@ class TestDocsStudioStaticIntegrity(unittest.TestCase):
             "function simulateContextPack(",
             "function validateJsonStructureJs(",
             "function compactJsonTextJs(",
+            "function compactIpynbJs(",
+            "function skeletonizeLean4Js(",
+            "function compactLabPayloadJs(",
+            "function simulateMultiTurnDelta(",
+            "function buildDeltaCliCommand(",
+            "function generateCtxpackToml(",
+            "function generateGithubActionYaml(",
             "function buildHttpEnvelope(",
             "async function probeLocalServer(",
             "async function syncLiveWorkspace(",
@@ -284,13 +320,17 @@ class TestDocsStudioStaticIntegrity(unittest.TestCase):
         docs_files = scan_repository(DOCS_DIR)
         findings = audit_files_for_secrets(docs_files)
         self.assertEqual(findings, [], f"Secret scanner flagged docs/ assets: {findings}")
-        test_file_findings = audit_files_for_secrets(scan_repository( Path(__file__).resolve() ))
-        self.assertEqual(test_file_findings, [], f"Secret scanner flagged test_docs_studio.py: {test_file_findings}")
+        test_file_findings = audit_files_for_secrets(scan_repository(Path(__file__).resolve()))
+        self.assertEqual(
+            test_file_findings,
+            [],
+            f"Secret scanner flagged test_docs_studio.py: {test_file_findings}",
+        )
 
     def test_styles_css_balanced_braces_and_responsive_rules(self) -> None:
         open_braces = self.css_text.count("{")
         close_braces = self.css_text.count("}")
-        self.assertGreater(open_braces, 80)
+        self.assertGreater(open_braces, 100)
         self.assertEqual(open_braces, close_braces, "Unbalanced CSS braces in docs/styles.css")
         self.assertIn("@media", self.css_text)
         for selector in (
@@ -302,6 +342,8 @@ class TestDocsStudioStaticIntegrity(unittest.TestCase):
             ".treemap-svg",
             ".connection-pill",
             ".labs-dual-grid",
+            ".delta-card",
+            ".automation-card",
         ):
             self.assertIn(selector, self.css_text)
 
@@ -377,7 +419,7 @@ class TestDocsStudioNodeRuntime(unittest.TestCase):
             """
         )
         self.assertEqual(res["count"], res["expectedCount"])
-        self.assertGreaterEqual(int(res["count"]), 28)
+        self.assertGreaterEqual(int(res["count"]), 32)
         self.assertTrue(res["allValid"])
         self.assertAlmostEqual(float(res["areaSum"]), float(res["expected"]), places=2)
 
@@ -398,7 +440,7 @@ class TestDocsStudioNodeRuntime(unittest.TestCase):
             }));
             """
         )
-        self.assertGreater(int(res["edges"]), 30)
+        self.assertGreater(int(res["edges"]), 40)
         self.assertAlmostEqual(float(res["prSum"]), 1.0, places=4)
         self.assertEqual(res["seedDist"], 0)
         self.assertGreater(int(res["hops2Count"]), int(res["hops1Count"]))
@@ -560,6 +602,248 @@ class TestDocsStudioNodeRuntime(unittest.TestCase):
         self.assertTrue(res["hasComponentsKey"])
         self.assertGreater(int(res["truncatedKeys"]), 8)
 
+    def test_ipynb_notebook_compactor_strips_base64_plots_and_exceeds_92_pct_savings(self) -> None:
+        res = self._eval_studio_js(
+            """
+            const rawNb = S.buildSampleJsonPreset("ipynb-notebook");
+            const out = S.compactLabPayloadJs(rawNb, { presetId: "ipynb-notebook", redact: true });
+            const cli = S.buildJsonCliCommand({ formatKind: out.formatKind });
+            console.log(JSON.stringify({
+              formatKind: out.formatKind,
+              savingsPct: out.stats.savingsPct,
+              plotsStripped: out.stats.plotsStripped,
+              htmlStripped: out.stats.htmlStripped,
+              hasCellMarkers: out.content.includes("# %% [markdown]") && out.content.includes("# %% [code]"),
+              hasPlotPlaceholder: out.content.includes("image/png") && out.content.includes("base64 plot omitted"),
+              strippedRawPng: !out.content.includes("iVBORw0KGgo"),
+              preservedErrorHeadline: out.content.includes("AssertionError: Calibration drift"),
+              cli
+            }));
+            """
+        )
+        self.assertEqual(res["formatKind"], "ipynb")
+        self.assertGreaterEqual(float(res["savingsPct"]), 92.0)
+        self.assertEqual(res["plotsStripped"], 1)
+        self.assertEqual(res["htmlStripped"], 1)
+        self.assertTrue(res["hasCellMarkers"])
+        self.assertTrue(res["hasPlotPlaceholder"])
+        self.assertTrue(res["strippedRawPng"])
+        self.assertTrue(res["preservedErrorHeadline"])
+        self.assertIn("notebook.ipynb", str(res["cli"]))
+
+    def test_ipynb_compactor_rejects_deep_json_bomb_in_o_n(self) -> None:
+        res = self._eval_studio_js(
+            """
+            const bomb = "[".repeat(4000) + "0" + "]".repeat(4000);
+            let status = 0;
+            try {
+              S.compactIpynbJs(bomb, { maxDepth: 24, strictDepthReject: true });
+            } catch (e) {
+              status = e.httpStatus;
+            }
+            console.log(JSON.stringify({ status }));
+            """
+        )
+        self.assertEqual(res["status"], 422)
+
+    def test_lean4_proof_skeletonizer_preserves_unicode_signatures_and_collapses_tactics(self) -> None:
+        res = self._eval_studio_js(
+            """
+            const rawLean = S.buildSampleJsonPreset("lean4-proof");
+            const out = S.compactLabPayloadJs(rawLean, { presetId: "lean4-proof" });
+            const cli = S.buildJsonCliCommand({ formatKind: out.formatKind });
+            console.log(JSON.stringify({
+              formatKind: out.formatKind,
+              savingsPct: out.stats.savingsPct,
+              proofsCollapsed: out.stats.proofsCollapsed,
+              hasStructure: out.content.includes("structure WitnessOperator"),
+              hasUnicodeForall: out.content.includes("∀ (x y : H), ‖T x - T y‖ ≤ κ * ‖x - y‖"),
+              hasInnerProdTheorem: out.content.includes("⟪(d (δ ω) + δ (d ω)), η⟫ = ⟪ω, (d (δ η) + δ (d η))⟫"),
+              hasBySorry: out.content.includes(":= by sorry"),
+              strippedTactics: !out.content.includes("have h_step_10") && !out.content.includes("have h_adj_10"),
+              cli
+            }));
+            """
+        )
+        self.assertEqual(res["formatKind"], "lean4")
+        self.assertGreaterEqual(float(res["savingsPct"]), 78.0)
+        self.assertEqual(res["proofsCollapsed"], 2)
+        self.assertTrue(res["hasStructure"])
+        self.assertTrue(res["hasUnicodeForall"])
+        self.assertTrue(res["hasInnerProdTheorem"])
+        self.assertTrue(res["hasBySorry"])
+        self.assertTrue(res["strippedTactics"])
+        self.assertIn("Theorem.lean", str(res["cli"]))
+
+    def test_multi_turn_delta_simulator_body_vs_signature_dependents_and_tombstones(self) -> None:
+        res = self._eval_studio_js(
+            """
+            const repo = S.SAMPLE_REPOS.ctxpack;
+            const g = S.buildDependencyGraph(repo.files);
+            const baseSim = S.simulateContextPack(repo, g, {
+              contextWindow: 128000,
+              reserveOutput: 16000,
+              strategy: "auto-skeleton",
+              kvCacheOrder: true,
+              smartRank: true
+            });
+
+            const turn1 = S.simulateMultiTurnDelta(repo, g, baseSim, {
+              turn: 1,
+              editedPaths: new Set(["src/ctxpack/packer.py"]),
+              deletedPaths: new Set(),
+              signatureChanged: false,
+              includeDependents: true
+            });
+
+            const turn2Body = S.simulateMultiTurnDelta(repo, g, baseSim, {
+              turn: 2,
+              editedPaths: new Set(["src/ctxpack/packer.py"]),
+              deletedPaths: new Set(),
+              signatureChanged: false,
+              includeDependents: true
+            });
+
+            const turn3Sig = S.simulateMultiTurnDelta(repo, g, baseSim, {
+              turn: 3,
+              editedPaths: new Set(["src/ctxpack/packer.py"]),
+              deletedPaths: new Set(),
+              signatureChanged: true,
+              includeDependents: true
+            });
+
+            const turn5Del = S.simulateMultiTurnDelta(repo, g, baseSim, {
+              turn: 5,
+              editedPaths: new Set(),
+              deletedPaths: new Set(["src/ctxpack/trace.py"]),
+              signatureChanged: false,
+              includeDependents: true
+            });
+
+            console.log(JSON.stringify({
+              t1Equal: turn1.deltaTokens === turn1.baselineTokens,
+              t2Savings: turn2Body.turnSavingsPct,
+              t2Deps: turn2Body.impactedDependentsCount,
+              t3Deps: turn3Sig.impactedDependentsCount,
+              t3MoreTokensThanT2: turn3Sig.deltaTokens > turn2Body.deltaTokens,
+              t5HasTombstone: turn5Del.entries.some(e => e.changeKind === "deleted" && e.presentation === "tombstone"),
+              t5Deps: turn5Del.impactedDependentsCount,
+              fiveTurnSavings: turn2Body.cumulativeFiveTurnSavingsPct
+            }));
+            """
+        )
+        self.assertTrue(res["t1Equal"])
+        self.assertGreaterEqual(float(res["t2Savings"]), 93.0)
+        self.assertEqual(res["t2Deps"], 0, "Body-only edit must not pull in 1-hop dependents")
+        self.assertGreaterEqual(int(res["t3Deps"]), 4, "Signature edit on packer.py must attach 1-hop callers")
+        self.assertTrue(res["t3MoreTokensThanT2"])
+        self.assertTrue(res["t5HasTombstone"])
+        self.assertGreaterEqual(int(res["t5Deps"]), 2)
+        self.assertGreaterEqual(float(res["fiveTurnSavings"]), 72.0)
+
+    def test_delta_cli_command_generator_turn1_manifest_and_subsequent_deltas(self) -> None:
+        res = self._eval_studio_js(
+            """
+            const t1 = S.buildDeltaCliCommand({ contextWindow: 128000, strategy: "auto-skeleton" }, { turn: 1 });
+            const t2 = S.buildDeltaCliCommand({ contextWindow: 128000, strategy: "auto-skeleton" }, { turn: 2, includeDependents: true });
+            const t2NoDeps = S.buildDeltaCliCommand({ contextWindow: 64000, strategy: "auto-skeleton" }, { turn: 3, includeDependents: false });
+            console.log(JSON.stringify({ t1, t2, t2NoDeps }));
+            """
+        )
+        self.assertIn("--save-manifest .ctxpack-manifest.json", str(res["t1"]))
+        self.assertEqual(
+            res["t2"],
+            "ctxpack delta --manifest .ctxpack-manifest.json . --window 128k --update-manifest -o delta.md",
+        )
+        self.assertIn("--no-dependents", str(res["t2NoDeps"]))
+
+    def test_generated_ctxpack_toml_parses_cleanly_with_real_python_config_loader(self) -> None:
+        res = self._eval_studio_js(
+            """
+            const autoToml = S.generateCtxpackToml({
+              contextWindow: 128000,
+              reserveOutput: 16000,
+              strategy: "auto-skeleton",
+              kvCacheOrder: true,
+              smartRank: true,
+              includeRepoMap: true,
+              excludedPaths: new Set(["dist/**", "vendor/**"]),
+              focusTarget: "src/ctxpack/packer.py",
+              sliceHops: 2,
+              jsonLimits: { maxDepth: 20, maxArrayItems: 6, maxKeys: 24, maxStringChars: 200, collapseVectors: true }
+            });
+            const skelToml = S.generateCtxpackToml({
+              contextWindow: 64000,
+              reserveOutput: 8000,
+              strategy: "skeleton",
+              kvCacheOrder: true,
+              smartRank: false
+            });
+            console.log(JSON.stringify({ autoToml, skelToml }));
+            """
+        )
+        auto_toml = str(res["autoToml"])
+        skel_toml = str(res["skelToml"])
+
+        cfg_base = load_config_from_text(auto_toml)
+        self.assertEqual(cfg_base.window, "128k")
+        self.assertTrue(cfg_base.auto_skeleton)
+        self.assertFalse(cfg_base.skeleton)
+        self.assertTrue(cfg_base.kv_cache)
+        self.assertTrue(cfg_base.repo_map)
+        self.assertEqual(cfg_base.focus, ("src/ctxpack/packer.py",))
+        self.assertEqual(cfg_base.hops, 2)
+        assert cfg_base.json_limits is not None
+        self.assertEqual(cfg_base.json_limits.max_depth, 20)
+        self.assertEqual(cfg_base.json_limits.max_array_items, 6)
+
+        # Also validate with pure-Python 3.10 fallback TOML parser and named profiles!
+        cfg_fallback = load_config_from_text(auto_toml, force_fallback_parser=True)
+        self.assertEqual(cfg_fallback.window, "128k")
+
+        cfg_pr = load_config_from_text(auto_toml, profile="pr-review")
+        self.assertEqual(cfg_pr.window, "64k")
+
+        cfg_ci = load_config_from_text(auto_toml, profile="ci-audit")
+        self.assertTrue(cfg_ci.skeleton)
+
+        cfg_skel = load_config_from_text(skel_toml)
+        self.assertTrue(cfg_skel.skeleton)
+        self.assertFalse(cfg_skel.auto_skeleton)
+
+    def test_generated_github_action_yaml_uses_roycekb0_ctxpack_v1_safely(self) -> None:
+        res = self._eval_studio_js(
+            """
+            const bundleYml = S.generateGithubActionYaml({
+              contextWindow: 128000,
+              strategy: "auto-skeleton",
+              actionMode: "bundle",
+              auditSecrets: true
+            });
+            const diffYml = S.generateGithubActionYaml({
+              contextWindow: 64000,
+              strategy: "full",
+              actionMode: "diff",
+              auditSecrets: true
+            });
+            console.log(JSON.stringify({ bundleYml, diffYml }));
+            """
+        )
+        bundle_yml = str(res["bundleYml"])
+        diff_yml = str(res["diffYml"])
+
+        self.assertIn("uses: RoyceKB0/ctxpack@v1", bundle_yml)
+        self.assertIn('mode: "bundle"', bundle_yml)
+        self.assertIn('window: "128k"', bundle_yml)
+        self.assertIn('auto-skeleton: "true"', bundle_yml)
+        self.assertIn('audit-secrets: "true"', bundle_yml)
+        self.assertIn('write-summary: "true"', bundle_yml)
+        self.assertNotIn("${{", bundle_yml)
+
+        self.assertIn('mode: "diff"', diff_yml)
+        self.assertIn('diff-rev: "origin/main...HEAD"', diff_yml)
+        self.assertIn('auto-skeleton: "false"', diff_yml)
+
     def test_bm25_query_ranker_subwords_and_one_hop_graph_propagation(self) -> None:
         res = self._eval_studio_js(
             """
@@ -685,12 +969,12 @@ class TestDocsStudioNodeRuntime(unittest.TestCase):
               async (url) => ({
                 ok: url === "./health",
                 status: 200,
-                json: async () => ({ status: "ok", service: "ctxpack", version: "1.2.0", root: "ctxpack" })
+                json: async () => ({ status: "ok", service: "ctxpack", version: "1.5.0", root: "ctxpack" })
               }),
               "http:"
             );
 
-            const mockApiFetch = async (url, init) => {
+            const mockApiFetch = async (url) => {
               const headers = { get: (k) => (k === "RateLimit-Remaining" ? "118" : null) };
               if (url.startsWith("./api/v1/tree")) {
                 return {
@@ -824,6 +1108,31 @@ class TestDocsStudioNodeRuntime(unittest.TestCase):
         self.assertTrue(res["hasBadSchemaErr"])
         self.assertEqual(res["graphFiles"], 2)
         self.assertEqual(res["graphEdges"], 1)
+
+    def test_ipynb_and_lean_language_inference_on_imported_tree(self) -> None:
+        res = self._eval_studio_js(
+            """
+            const imported = S.parseImportedCtxpackJson(JSON.stringify({
+              root: "formal-ml",
+              total_tokens: 9400,
+              total_files: 2,
+              top_files: [
+                { path: "notebooks/ablation.ipynb", tokens: 6200 },
+                { path: "Formal/Witness.lean", tokens: 3200 }
+              ]
+            }));
+            console.log(JSON.stringify({
+              lang0: imported.files[0].language,
+              skel0: imported.files[0].canSkeletonize,
+              lang1: imported.files[1].language,
+              skel1: imported.files[1].canSkeletonize
+            }));
+            """
+        )
+        self.assertEqual(res["lang0"], "Jupyter")
+        self.assertTrue(res["skel0"])
+        self.assertEqual(res["lang1"], "Lean")
+        self.assertTrue(res["skel1"])
 
 
 if __name__ == "__main__":

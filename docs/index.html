@@ -9,9 +9,9 @@
   />
   <meta
     name="description"
-    content="ctxpack v1.2.0 Context Window Studio — Interactive codebase token treemap, LLM context window fill simulator, JSON safety limits &amp; vector compactor, BM25 query ranker, HTTP envelope generator, and local ctxpack serve connector."
+    content="ctxpack v1.5.0 Context Window Studio — Interactive codebase token treemap, multi-turn delta session simulator, Jupyter .ipynb &amp; Lean 4 compactor, .ctxpack.toml &amp; GitHub Action generator, and local ctxpack serve connector."
   />
-  <title>ctxpack v1.2.0 — Interactive Context Window Studio, JSON Compactor &amp; HTTP/MCP Workbench</title>
+  <title>ctxpack v1.5.0 — Interactive Context Window Studio, Multi-Turn Delta &amp; Compaction Workbench</title>
   <link
     rel="icon"
     href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b0f17' stroke='%232d3b52' stroke-width='2'/%3E%3Crect x='5' y='5' width='13' height='13' rx='2.5' fill='%233b82f6'/%3E%3Crect x='20' y='5' width='7' height='13' rx='2' fill='%2310b981'/%3E%3Crect x='5' y='20' width='8' height='7' rx='2' fill='%23a855f7'/%3E%3Crect x='15' y='20' width='12' height='7' rx='2' fill='%23f59e0b'/%3E%3C/svg%3E"
@@ -33,11 +33,11 @@
         <div>
           <div class="brand-title-row">
             <h1 class="brand-name">ctxpack</h1>
-            <span class="version-pill">v1.2.0</span>
+            <span class="version-pill">v1.5.0</span>
             <span class="studio-tag">Context Window Studio</span>
           </div>
           <p class="brand-subtitle">
-            Squarified Treemap &middot; Auto-Skeleton &amp; KV-Cache Simulator &middot; JSON Limits Compactor &middot; BM25 Query &amp; HTTP Envelopes
+            Squarified Treemap &middot; Multi-Turn Delta Simulator &middot; JSON / .ipynb / Lean 4 Compactor &middot; CI Action &amp; Config Exporter
           </p>
         </div>
       </div>
@@ -70,8 +70,14 @@
         >
           Live HTTP Pack
         </button>
+        <button type="button" id="jump-delta-lab-btn" class="btn btn-ghost">
+          Multi-Turn Delta
+        </button>
         <button type="button" id="jump-json-lab-btn" class="btn btn-ghost">
-          JSON Limits Lab
+          Compactor Lab
+        </button>
+        <button type="button" id="jump-automation-btn" class="btn btn-ghost">
+          .toml &amp; GitHub Action
         </button>
         <button type="button" id="open-import-btn" class="btn btn-accent">
           Import ctxpack JSON
@@ -96,7 +102,7 @@
         <div class="preset-group" id="repo-presets" role="group" aria-label="Sample Architecture Presets">
           <span class="strip-label">Repository:</span>
           <button type="button" id="preset-ctxpack" class="preset-pill active" data-repo="ctxpack">
-            ctxpack v1.2 (Python Context Engine)
+            ctxpack v1.5 (Python Context Engine)
           </button>
           <button type="button" id="preset-polyglot" class="preset-pill" data-repo="polyglot">
             Polyglot Microservices Monorepo (TS + Go + C#)
@@ -560,25 +566,115 @@
       </aside>
     </section>
 
-    <!-- SECTION 3: INTERACTIVE JSON LIMITS & PAYLOAD COMPACTOR + PROVIDER HTTP ENVELOPE LABS -->
+    <!-- SECTION 2.5: MULTI-TURN SESSION DELTA (`ctxpack delta`) & KV-CACHE SAVINGS SIMULATOR -->
+    <section id="delta-simulator-card" class="card delta-card" aria-label="Multi-Turn Session Delta and KV-Cache Savings Simulator">
+      <div class="delta-header">
+        <div>
+          <div class="lab-title-row">
+            <h2 class="pane-heading">Multi-Turn Session Delta (`ctxpack delta`) &amp; Token Savings Simulator</h2>
+            <span id="delta-savings-badge" class="savings-pill">94.8% turn savings</span>
+          </div>
+          <p class="matrix-subtitle">
+            Snapshots Turn 1 hashes into <code>.ctxpack-manifest.json</code> and transmits only modified files, <code>[DELETED]</code> tombstones, and 1-hop dependents when public signatures change.
+          </p>
+        </div>
+        <div id="delta-turn-pills" class="pill-row" role="group" aria-label="Coding Session Turn Selector">
+          <button type="button" class="model-pill" data-turn="1">Turn 1 &middot; Baseline</button>
+          <button type="button" class="model-pill active" data-turn="2">Turn 2 &middot; Body Edit</button>
+          <button type="button" class="model-pill" data-turn="3">Turn 3 &middot; Signature Edit</button>
+          <button type="button" class="model-pill" data-turn="4">Turn 4 &middot; Multi-File</button>
+          <button type="button" class="model-pill" data-turn="5">Turn 5 &middot; File Deleted</button>
+        </div>
+      </div>
+
+      <div class="delta-workbench-grid">
+        <div class="delta-controls-col">
+          <div class="delta-toggles-row">
+            <label class="toggle-chip" for="delta-sig-changed-toggle" title="When a modified file changes its public AST signature, 1-hop callers are attached as compact skeletons">
+              <input type="checkbox" id="delta-sig-changed-toggle" />
+              <span>Public AST Signature Changed</span>
+            </label>
+            <label class="toggle-chip" for="delta-include-deps-toggle" title="Include 1-hop impacted dependents when signatures change (uncheck for --no-dependents)">
+              <input type="checkbox" id="delta-include-deps-toggle" checked />
+              <span>Attach 1-Hop Impacted Callers</span>
+            </label>
+          </div>
+
+          <div class="delta-picker-header">
+            <span class="dep-heading">Toggle Files Edited This Turn</span>
+            <span id="delta-edited-count-badge" class="micro-badge subtle">1 edited</span>
+          </div>
+          <div id="delta-files-picker" class="delta-files-picker" role="group" aria-label="Files edited in active turn"></div>
+        </div>
+
+        <div class="delta-telemetry-col">
+          <div class="delta-gauge-box">
+            <div class="gauge-topline">
+              <span id="delta-turn-headline" class="gauge-summary-text"></span>
+              <span id="delta-five-turn-summary" class="micro-badge"></span>
+            </div>
+            <div class="delta-compare-bars">
+              <div class="delta-bar-row">
+                <span class="delta-bar-label">Naive Re-Send</span>
+                <div class="delta-track">
+                  <div id="delta-naive-bar" class="delta-fill naive-fill" style="width: 100%"></div>
+                </div>
+                <span id="delta-naive-tok" class="delta-bar-val">0 tok</span>
+              </div>
+              <div class="delta-bar-row">
+                <span class="delta-bar-label">ctxpack delta</span>
+                <div class="delta-track">
+                  <div id="delta-surgical-bar" class="delta-fill surgical-fill" style="width: 6%"></div>
+                </div>
+                <span id="delta-surgical-tok" class="delta-bar-val">0 tok</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="delta-payload-box">
+            <div class="stream-header">
+              <span class="dep-heading">Transmitted Turn-Delta Entries</span>
+              <span id="delta-unchanged-skipped" class="micro-badge subtle">0 unchanged skipped</span>
+            </div>
+            <div id="delta-payload-list" class="delta-payload-list"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="cli-bar compact-cli">
+        <div class="cli-code-wrap">
+          <span class="cli-prompt" aria-hidden="true">$</span>
+          <code id="delta-cli-command" class="cli-command-text">ctxpack delta --manifest .ctxpack-manifest.json . --window 128k --update-manifest -o delta.md</code>
+        </div>
+        <button type="button" id="copy-delta-cli-btn" class="btn btn-xs btn-primary">Copy Delta CLI</button>
+      </div>
+    </section>
+
+    <!-- SECTION 3: INTERACTIVE JSON / .IPYNB / LEAN 4 COMPACTOR + PROVIDER HTTP ENVELOPE LABS -->
     <section id="v12-labs-grid" class="labs-dual-grid" aria-label="JSON Safety Limits Compactor and Provider HTTP Envelope Exporter">
       <!-- Left Lab: JSON Safety Limits & Schema-Preserving Compactor (`ctxpack json`) -->
       <div id="json-limits-lab-card" class="card lab-card">
         <div class="lab-header">
           <div>
             <div class="lab-title-row">
-              <h2 class="pane-heading">JSON Limits &amp; Schema-Preserving Compactor (`ctxpack json`)</h2>
+              <h2 class="pane-heading">JSON Limits, Jupyter <code>.ipynb</code> &amp; Lean 4 <code>.lean</code> Compactor Lab</h2>
               <span id="json-savings-badge" class="savings-pill">-96.0% tok</span>
             </div>
             <p class="matrix-subtitle">
-              Iterative non-recursive depth/byte guard + float-vector collapsing, heterogeneous array sampling, OpenAPI priority-key retention &amp; secret redaction.
+              O(N) JSON bomb &amp; float-vector compactor, Jupyter <code>.ipynb</code> base64-plot stripper (<code># %%</code> cells), and Lean 4 <code>:= by sorry</code> formal proof skeletonizer.
             </p>
           </div>
         </div>
 
-        <div id="json-lab-presets" class="pill-row" role="group" aria-label="Sample JSON Compaction Presets">
+        <div id="json-lab-presets" class="pill-row" role="group" aria-label="Sample Compaction Presets">
           <button type="button" class="model-pill active" data-json-preset="rag-vector">
             1,536-Float RAG Embedding
+          </button>
+          <button type="button" class="model-pill" data-json-preset="ipynb-notebook">
+            Jupyter Notebook (.ipynb)
+          </button>
+          <button type="button" class="model-pill" data-json-preset="lean4-proof">
+            Lean 4 Proof (.lean)
           </button>
           <button type="button" class="model-pill" data-json-preset="api-array">
             200-Item Heterogeneous Array
@@ -726,6 +822,49 @@
       </div>
     </section>
 
+    <!-- SECTION 3.5: 1-CLICK EXPORT .CTXPACK.TOML & GITHUB ACTION (`uses: RoyceKB0/ctxpack@v1`) GENERATOR -->
+    <section id="automation-export-card" class="card automation-card" aria-label="Export .ctxpack.toml and GitHub Action Workflow Generator">
+      <div class="automation-header">
+        <div>
+          <div class="lab-title-row">
+            <h2 class="pane-heading">1-Click Config (<code>.ctxpack.toml</code>) &amp; GitHub Action (<code>uses: RoyceKB0/ctxpack@v1</code>) Exporter</h2>
+            <span id="automation-sync-badge" class="micro-badge">Synced with Active Studio Controls</span>
+          </div>
+          <p class="matrix-subtitle">
+            Generate a drop-in <code>.ctxpack.toml</code> repository profile or reusable CI workflow matching your active window, strategy, JSON limits, and secret audit settings.
+          </p>
+        </div>
+
+        <div class="automation-controls">
+          <div class="mini-seg" role="group" aria-label="Configuration Export Target">
+            <button type="button" id="tab-export-toml" class="mini-seg-btn active">.ctxpack.toml</button>
+            <button type="button" id="tab-export-gh-action" class="mini-seg-btn">.github/workflows/ctxpack.yml</button>
+          </div>
+
+          <select id="gh-action-mode-select" class="compact-select" aria-label="GitHub Action execution mode">
+            <option value="bundle" selected>Action Mode: bundle</option>
+            <option value="diff">Action Mode: diff (PR)</option>
+            <option value="tree">Action Mode: tree</option>
+            <option value="audit-secrets">Action Mode: audit-secrets</option>
+          </select>
+
+          <label class="inline-check" for="gh-action-audit-toggle">
+            <input type="checkbox" id="gh-action-audit-toggle" checked />
+            <span>Audit Secrets Gate</span>
+          </label>
+
+          <button type="button" id="download-automation-btn" class="btn btn-xs btn-ghost">
+            Download .ctxpack.toml
+          </button>
+          <button type="button" id="copy-automation-btn" class="btn btn-xs btn-primary">
+            Copy Config
+          </button>
+        </div>
+      </div>
+
+      <pre id="automation-output-pre" class="lab-output automation-pre" tabindex="0"></pre>
+    </section>
+
     <!-- SECTION 4: CROSS-MODEL CONTEXT WINDOW EVALUATION MATRIX -->
     <section class="card models-matrix-card" aria-label="Cross-Model Context Window Evaluation Matrix">
       <div class="matrix-header">
@@ -757,7 +896,7 @@
   <footer class="studio-footer">
     <div class="footer-inner">
       <span>
-        <strong>ctxpack v1.2.0</strong> &mdash; Zero-dependency Python Context Window Engineering Suite, JSON Compactor &amp; HTTP/MCP Server
+        <strong>ctxpack v1.5.0</strong> &mdash; Zero-dependency Python Context Window Engineering Suite, Multi-Turn Delta Packer, GitHub Action &amp; HTTP/MCP Server
       </span>
       <span>
         Strict CSP (<code>connect-src 'self'</code>) &middot; Zero external CDNs &middot; Source &amp; JSON never leave your machine.
