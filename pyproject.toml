@@ -8,7 +8,7 @@ version = "1.5.0"
 description = "Zero-dependency context window & MCP/HTTP suite: AST, JSON/SQL/CSV, Jupyter .ipynb & Lean 4 skeletonizer, multi-turn delta packer, SHA-256 cache/watcher, BM25 query filler, OpenAPI 3.1 + HTTP/stdio MCP server, and treemap studio"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = { text = "Apache-2.0" }
 authors = [
     { name = "RoyceKB0", email = "370801620+RoyceKB0@users.noreply.github.com" },
 ]
@@ -34,7 +34,7 @@ classifiers = [
     "Environment :: Web Environment",
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
+    "License :: OSI Approved :: Apache Software License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",

@@ -713,7 +713,7 @@ def build_openapi_spec(*, host: str = "127.0.0.1", port: int = 8765) -> dict[str
                 "JSON payload compaction, and Streamable HTTP MCP."
             ),
             "version": __version__,
-            "license": {"name": "MIT"},
+            "license": {"name": "Apache-2.0"},
         },
         "servers": [
             {

@@ -6,7 +6,7 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![OpenAPI 3.1 + HTTP MCP](https://img.shields.io/badge/HTTP_%26_MCP-OpenAPI_3.1_%7C_9--Tool_MCP-0ea5e9)](src/ctxpack/http_server.py)
 [![Dependencies: Zero](https://img.shields.io/badge/dependencies-zero-2ea44f)](pyproject.toml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
 **`ctxpack` v1.5.0** is a fast, pure-Python (`>=3.10`, **zero external runtime dependencies**) **Context Window, Multi-Turn Session Delta, JSON-Limits & MCP/HTTP Engineering Suite** for LLM code reviews, prompt caching, formal verification (Lean 4), literate notebooks (`.ipynb`), root-cause debugging, and autonomous agent pipelines.
 
@@ -248,4 +248,4 @@ PYTHONPATH=src python -W error -m unittest discover -s tests -v
 
 ## License
 
-Released under the [MIT License](LICENSE).
+Released under the [Apache License 2.0](LICENSE).
